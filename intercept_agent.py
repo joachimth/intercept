@@ -3310,23 +3310,23 @@ class ModeManager:
                         # Analyze each RF signal like local mode does
                         analyzed_signals = []
                         rf_threats = []
-                        for signal in rf_signals:
-                            analyzed = dict(signal)
+                        for rf_signal in rf_signals:
+                            analyzed = dict(rf_signal)
                             is_threat = False
 
                             # Use detector to analyze for threats (same as local mode)
                             if hasattr(self, "_tscm_detector") and self._tscm_detector:
-                                threat = self._tscm_detector.analyze_rf_signal(signal)
+                                threat = self._tscm_detector.analyze_rf_signal(rf_signal)
                                 if threat:
                                     rf_threats.append(threat)
                                     is_threat = True
-                                classification = self._tscm_detector.classify_rf_signal(signal)
+                                classification = self._tscm_detector.classify_rf_signal(rf_signal)
                                 analyzed["is_new"] = not classification.get("in_baseline", False)
                                 analyzed["reasons"] = classification.get("reasons", [])
 
                             # Use correlation engine for scoring (same as local mode)
                             if hasattr(self, "_tscm_correlation") and self._tscm_correlation:
-                                profile = self._tscm_correlation.analyze_rf_signal(signal)
+                                profile = self._tscm_correlation.analyze_rf_signal(rf_signal)
                                 analyzed["classification"] = profile.risk_level.value
                                 analyzed["score"] = profile.total_score
                                 analyzed["score_modifier"] = profile.score_modifier
