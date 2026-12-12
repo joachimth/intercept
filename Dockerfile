@@ -58,7 +58,7 @@ RUN cd /tmp \
 
 # Build AIS-catcher
 RUN cd /tmp \
-    && git clone https://github.com/jvde-github/AIS-catcher.git \
+    && git clone --depth 1 https://github.com/jvde-github/AIS-catcher.git \
     && cd AIS-catcher \
     && mkdir build && cd build \
     && cmake .. \
@@ -76,7 +76,7 @@ RUN cd /tmp \
 
 # Build rx_tools
 RUN cd /tmp \
-    && git clone https://github.com/rxseger/rx_tools.git \
+    && git clone --depth 1 https://github.com/rxseger/rx_tools.git \
     && cd rx_tools \
     && mkdir build && cd build \
     && cmake .. \
