@@ -4,10 +4,10 @@ WiFi Hotspot Captive Portal for INTERCEPT
 Automatically launched when no network is detected at boot
 """
 
-from flask import Flask, request, render_template_string, redirect
 import subprocess
-import os
 import sys
+
+from flask import Flask, render_template_string, request
 
 app = Flask(__name__)
 

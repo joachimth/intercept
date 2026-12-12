@@ -7,13 +7,13 @@ import threading
 import time
 from typing import Any
 
-logger = logging.getLogger('intercept.cleanup')
+logger = logging.getLogger("intercept.cleanup")
 
 
 class DataStore:
     """Thread-safe data store with automatic cleanup of stale entries."""
 
-    def __init__(self, max_age_seconds: float = 300.0, name: str = 'data'):
+    def __init__(self, max_age_seconds: float = 300.0, name: str = "data"):
         """
         Initialize data store.
 
@@ -123,26 +123,33 @@ class DataStore:
         Returns:
             Number of entries removed
         """
+        # Capture now once so both the scan and re-validation use the same cutoff.
         now = time.time()
-        expired = []
 
         with self._lock:
-            for key, timestamp in self.timestamps.items():
-                if now - timestamp > self.max_age:
-                    expired.append(key)
+            timestamps_snapshot = list(self.timestamps.items())
 
+        expired = [k for k, t in timestamps_snapshot if now - t > self.max_age]
+
+        if not expired:
+            return 0
+
+        deleted = 0
+        with self._lock:
             for key in expired:
-                del self.data[key]
-                del self.timestamps[key]
+                if key in self.timestamps and now - self.timestamps[key] > self.max_age:
+                    del self.data[key]
+                    del self.timestamps[key]
+                    deleted += 1
 
-        if expired:
-            logger.debug(f"{self.name}: Cleaned up {len(expired)} stale entries")
+        if deleted:
+            logger.debug(f"{self.name}: Cleaned up {deleted} stale entries")
 
-        return len(expired)
+        return deleted
 
 
 class CleanupManager:
-    """Manages periodic cleanup of multiple data stores."""
+    """Manages periodic cleanup of multiple data stores and database tables."""
 
     def __init__(self, interval: float = 60.0):
         """
@@ -152,9 +159,11 @@ class CleanupManager:
             interval: Cleanup interval in seconds
         """
         self.stores: list[DataStore] = []
+        self.db_cleanup_funcs: list[tuple[callable, int]] = []  # (func, interval_multiplier)
         self.interval = interval
         self._timer: threading.Timer | None = None
         self._running = False
+        self._cleanup_count = 0
         self._lock = threading.Lock()
 
     def register(self, store: DataStore) -> None:
@@ -168,6 +177,17 @@ class CleanupManager:
         with self._lock:
             if store in self.stores:
                 self.stores.remove(store)
+
+    def register_db_cleanup(self, func: callable, interval_multiplier: int = 60) -> None:
+        """
+        Register a database cleanup function.
+
+        Args:
+            func: Cleanup function to call (should return number of deleted rows)
+            interval_multiplier: How many cleanup cycles to wait between calls (default: 60 = 1 hour if interval is 60s)
+        """
+        with self._lock:
+            self.db_cleanup_funcs.append((func, interval_multiplier))
 
     def start(self) -> None:
         """Start the cleanup timer."""
@@ -194,17 +214,32 @@ class CleanupManager:
         self._timer.start()
 
     def _run_cleanup(self) -> None:
-        """Run cleanup on all registered stores."""
+        """Run cleanup on all registered stores and database tables."""
         total_cleaned = 0
 
+        # Cleanup in-memory data stores
         with self._lock:
             stores = list(self.stores)
+            db_funcs = list(self.db_cleanup_funcs)
+            self._cleanup_count += 1
+            current_count = self._cleanup_count
 
         for store in stores:
             try:
                 total_cleaned += store.cleanup()
             except Exception as e:
                 logger.error(f"Error cleaning up {store.name}: {e}")
+
+        # Cleanup database tables (less frequently)
+        for func, interval_multiplier in db_funcs:
+            if current_count % interval_multiplier == 0:
+                try:
+                    deleted = func()
+                    if deleted > 0:
+                        logger.info(f"Database cleanup: {func.__name__} removed {deleted} rows")
+                        total_cleaned += deleted
+                except Exception as e:
+                    logger.error(f"Error in database cleanup {func.__name__}: {e}")
 
         if total_cleaned > 0:
             logger.info(f"Cleanup complete: removed {total_cleaned} stale entries")
@@ -228,11 +263,7 @@ class CleanupManager:
 cleanup_manager = CleanupManager(interval=60.0)
 
 
-def cleanup_dict(
-    data: dict[str, Any],
-    timestamps: dict[str, float],
-    max_age_seconds: float = 300.0
-) -> list[str]:
+def cleanup_dict(data: dict[str, Any], timestamps: dict[str, float], max_age_seconds: float = 300.0) -> list[str]:
     """
     Clean up stale entries from a dictionary.
 

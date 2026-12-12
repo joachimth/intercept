@@ -9,20 +9,21 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Callable, Dict, Optional, Any
+from typing import Any, Callable
 
-logger = logging.getLogger('intercept.process_monitor')
+logger = logging.getLogger("intercept.process_monitor")
 
 
 @dataclass
 class ProcessInfo:
     """Information about a monitored process."""
+
     name: str
     process: Any  # subprocess.Popen
     started_at: datetime = field(default_factory=datetime.now)
     restart_count: int = 0
-    last_restart: Optional[datetime] = None
-    restart_callback: Optional[Callable] = None
+    last_restart: datetime | None = None
+    restart_callback: Callable | None = None
     max_restarts: int = 3
     backoff_seconds: float = 5.0
     enabled: bool = True
@@ -39,19 +40,19 @@ class ProcessMonitor:
     """
 
     def __init__(self, check_interval: float = 5.0):
-        self.processes: Dict[str, ProcessInfo] = {}
+        self.processes: dict[str, ProcessInfo] = {}
         self.check_interval = check_interval
         self._running = False
-        self._thread: Optional[threading.Thread] = None
+        self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
 
     def register(
         self,
         name: str,
         process: Any,
-        restart_callback: Optional[Callable] = None,
+        restart_callback: Callable | None = None,
         max_restarts: int = 3,
-        backoff_seconds: float = 5.0
+        backoff_seconds: float = 5.0,
     ) -> None:
         """
         Register a process for monitoring.
@@ -69,7 +70,7 @@ class ProcessMonitor:
                 process=process,
                 restart_callback=restart_callback,
                 max_restarts=max_restarts,
-                backoff_seconds=backoff_seconds
+                backoff_seconds=backoff_seconds,
             )
             logger.info(f"Registered process for monitoring: {name}")
 
@@ -112,6 +113,8 @@ class ProcessMonitor:
 
     def _check_all_processes(self) -> None:
         """Check health of all registered processes."""
+        # Collect crashed processes under lock, handle restarts outside
+        crashed: list[tuple[str, ProcessInfo]] = []
         with self._lock:
             for name, info in list(self.processes.items()):
                 if not info.enabled:
@@ -123,46 +126,47 @@ class ProcessMonitor:
                 # Check if process has terminated
                 return_code = info.process.poll()
                 if return_code is not None:
-                    logger.warning(
-                        f"Process '{name}' terminated with code {return_code}"
-                    )
-                    self._handle_crash(name, info)
+                    logger.warning(f"Process '{name}' terminated with code {return_code}")
+                    crashed.append((name, info))
+
+        # Handle restarts outside lock (involves sleeps and callbacks)
+        for name, info in crashed:
+            self._handle_crash(name, info)
 
     def _handle_crash(self, name: str, info: ProcessInfo) -> None:
-        """Handle a crashed process."""
+        """Handle a crashed process. Must be called WITHOUT holding self._lock."""
         if info.restart_callback is None:
             logger.info(f"No restart callback for '{name}', skipping auto-restart")
             return
 
         if info.restart_count >= info.max_restarts:
-            logger.error(
-                f"Process '{name}' exceeded max restarts ({info.max_restarts}), "
-                "disabling auto-restart"
-            )
-            info.enabled = False
+            logger.error(f"Process '{name}' exceeded max restarts ({info.max_restarts}), disabling auto-restart")
+            with self._lock:
+                info.enabled = False
             return
 
         # Calculate backoff with exponential increase
-        backoff = info.backoff_seconds * (2 ** info.restart_count)
+        backoff = info.backoff_seconds * (2**info.restart_count)
         logger.info(
-            f"Attempting to restart '{name}' in {backoff:.1f}s "
-            f"(attempt {info.restart_count + 1}/{info.max_restarts})"
+            f"Attempting to restart '{name}' in {backoff:.1f}s (attempt {info.restart_count + 1}/{info.max_restarts})"
         )
 
-        # Wait for backoff period
+        # Wait for backoff period outside lock
         time.sleep(backoff)
 
         # Attempt restart
         try:
             info.restart_callback()
-            info.restart_count += 1
-            info.last_restart = datetime.now()
+            with self._lock:
+                info.restart_count += 1
+                info.last_restart = datetime.now()
             logger.info(f"Successfully restarted '{name}'")
         except Exception as e:
             logger.error(f"Failed to restart '{name}': {e}")
-            info.restart_count += 1
+            with self._lock:
+                info.restart_count += 1
 
-    def get_status(self) -> Dict[str, Any]:
+    def get_status(self) -> dict[str, Any]:
         """
         Get status of all monitored processes.
 
@@ -172,17 +176,14 @@ class ProcessMonitor:
         with self._lock:
             status = {}
             for name, info in self.processes.items():
-                is_running = (
-                    info.process is not None and
-                    info.process.poll() is None
-                )
+                is_running = info.process is not None and info.process.poll() is None
                 status[name] = {
-                    'running': is_running,
-                    'started_at': info.started_at.isoformat() if info.started_at else None,
-                    'restart_count': info.restart_count,
-                    'last_restart': info.last_restart.isoformat() if info.last_restart else None,
-                    'auto_restart_enabled': info.enabled,
-                    'return_code': info.process.poll() if info.process else None
+                    "running": is_running,
+                    "started_at": info.started_at.isoformat() if info.started_at else None,
+                    "restart_count": info.restart_count,
+                    "last_restart": info.last_restart.isoformat() if info.last_restart else None,
+                    "auto_restart_enabled": info.enabled,
+                    "return_code": info.process.poll() if info.process else None,
                 }
             return status
 

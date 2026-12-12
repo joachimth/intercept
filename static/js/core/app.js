@@ -32,13 +32,16 @@ let muted = localStorage.getItem('audioMuted') === 'true';
 
 // Observer location (load from localStorage or default to London)
 let observerLocation = (function() {
-    const saved = localStorage.getItem('observerLocation');
-    if (saved) {
-        try {
-            const parsed = JSON.parse(saved);
-            if (parsed.lat && parsed.lon) return parsed;
-        } catch (e) {}
+    if (window.ObserverLocation && ObserverLocation.getForModule) {
+        return ObserverLocation.getForModule('observerLocation');
     }
+    const saved = localStorage.getItem('observerLocation');
+            if (saved) {
+                try {
+                    const parsed = JSON.parse(saved);
+                    if (parsed.lat !== undefined && parsed.lat !== null && parsed.lon !== undefined && parsed.lon !== null) return parsed;
+                } catch (e) {}
+            }
     return { lat: 51.5074, lon: -0.1278 };
 })();
 
@@ -74,39 +77,23 @@ function declineDisclaimer() {
 
 function updateHeaderClock() {
     const now = new Date();
-    const utc = now.toISOString().substring(11, 19);
-    document.getElementById('headerUtcTime').textContent = utc;
+    const el = document.getElementById('headerUtcTime');
+    const label = document.querySelector('.utc-label');
+    if (typeof InterceptTime !== 'undefined') {
+        if (el) el.textContent = InterceptTime.fullTime(now);
+        if (label) label.textContent = InterceptTime.getLabel() || 'LOCAL';
+    } else {
+        if (el) el.textContent = now.toISOString().substring(11, 19);
+    }
 }
 
-// ============== HEADER STATS SYNC ==============
-
-function syncHeaderStats() {
-    // Pager stats
-    document.getElementById('headerMsgCount').textContent = msgCount;
-    document.getElementById('headerPocsagCount').textContent = pocsagCount;
-    document.getElementById('headerFlexCount').textContent = flexCount;
-
-    // Sensor stats
-    document.getElementById('headerSensorCount').textContent = document.getElementById('sensorCount')?.textContent || '0';
-    document.getElementById('headerDeviceTypeCount').textContent = document.getElementById('deviceCount')?.textContent || '0';
-
-    // WiFi stats
-    document.getElementById('headerApCount').textContent = document.getElementById('apCount')?.textContent || '0';
-    document.getElementById('headerClientCount').textContent = document.getElementById('clientCount')?.textContent || '0';
-    document.getElementById('headerHandshakeCount').textContent = document.getElementById('handshakeCount')?.textContent || '0';
-    document.getElementById('headerDroneCount').textContent = document.getElementById('droneCount')?.textContent || '0';
-
-    // Bluetooth stats
-    document.getElementById('headerBtDeviceCount').textContent = document.getElementById('btDeviceCount')?.textContent || '0';
-    document.getElementById('headerBtBeaconCount').textContent = document.getElementById('btBeaconCount')?.textContent || '0';
-
-    // Aircraft stats
-    document.getElementById('headerAircraftCount').textContent = document.getElementById('aircraftCount')?.textContent || '0';
-    document.getElementById('headerAdsbMsgCount').textContent = document.getElementById('adsbMsgCount')?.textContent || '0';
-    document.getElementById('headerIcaoCount').textContent = document.getElementById('icaoCount')?.textContent || '0';
-
-    // Satellite stats
-    document.getElementById('headerPassCount').textContent = document.getElementById('passCount')?.textContent || '0';
+function initTimeSettings() {
+    const tzSelect = document.getElementById('globalTimezoneSelect');
+    const fmtSelect = document.getElementById('globalTimeFormatSelect');
+    if (typeof InterceptTime !== 'undefined') {
+        if (tzSelect) tzSelect.value = InterceptTime.getTimezone();
+        if (fmtSelect) fmtSelect.value = InterceptTime.getHour12() ? '12' : '24';
+    }
 }
 
 // ============== MODE SWITCHING ==============
@@ -126,7 +113,7 @@ function switchMode(mode) {
     const modeMap = {
         'pager': 'pager', 'sensor': '433', 'aircraft': 'aircraft',
         'satellite': 'satellite', 'wifi': 'wifi', 'bluetooth': 'bluetooth',
-        'listening': 'listening'
+        'meshtastic': 'meshtastic'
     };
     document.querySelectorAll('.mode-nav-btn').forEach(btn => {
         const label = btn.querySelector('.nav-label');
@@ -138,34 +125,29 @@ function switchMode(mode) {
     // Toggle mode content visibility
     document.getElementById('pagerMode').classList.toggle('active', mode === 'pager');
     document.getElementById('sensorMode').classList.toggle('active', mode === 'sensor');
-    document.getElementById('aircraftMode').classList.toggle('active', mode === 'aircraft');
+    document.getElementById('aircraftMode')?.classList.toggle('active', mode === 'aircraft');
     document.getElementById('satelliteMode').classList.toggle('active', mode === 'satellite');
     document.getElementById('wifiMode').classList.toggle('active', mode === 'wifi');
     document.getElementById('bluetoothMode').classList.toggle('active', mode === 'bluetooth');
-    document.getElementById('listeningPostMode').classList.toggle('active', mode === 'listening');
+    document.getElementById('aprsMode')?.classList.toggle('active', mode === 'aprs');
+    document.getElementById('tscmMode')?.classList.toggle('active', mode === 'tscm');
+    document.getElementById('rtlamrMode')?.classList.toggle('active', mode === 'rtlamr');
+    document.getElementById('spystationsMode')?.classList.toggle('active', mode === 'spystations');
+    document.getElementById('meshtasticMode')?.classList.toggle('active', mode === 'meshtastic');
 
-    // Toggle stats visibility
-    document.getElementById('pagerStats').style.display = mode === 'pager' ? 'flex' : 'none';
-    document.getElementById('sensorStats').style.display = mode === 'sensor' ? 'flex' : 'none';
-    document.getElementById('aircraftStats').style.display = mode === 'aircraft' ? 'flex' : 'none';
-    document.getElementById('satelliteStats').style.display = mode === 'satellite' ? 'flex' : 'none';
-    document.getElementById('wifiStats').style.display = mode === 'wifi' ? 'flex' : 'none';
-    document.getElementById('btStats').style.display = mode === 'bluetooth' ? 'flex' : 'none';
+    // Toggle stats visibility via class
+    document.getElementById('pagerStats')?.classList.toggle('active', mode === 'pager');
+    document.getElementById('sensorStats')?.classList.toggle('active', mode === 'sensor');
+    document.getElementById('aircraftStats')?.classList.toggle('active', mode === 'aircraft');
+    document.getElementById('satelliteStats')?.classList.toggle('active', mode === 'satellite');
+    document.getElementById('wifiStats')?.classList.toggle('active', mode === 'wifi');
 
-    // Hide signal meter - individual panels show signal strength where needed
-    document.getElementById('signalMeter').style.display = 'none';
-
-    // Update header stats groups
-    document.getElementById('headerPagerStats').classList.toggle('active', mode === 'pager');
-    document.getElementById('headerSensorStats').classList.toggle('active', mode === 'sensor');
-    document.getElementById('headerAircraftStats').classList.toggle('active', mode === 'aircraft');
-    document.getElementById('headerSatelliteStats').classList.toggle('active', mode === 'satellite');
-    document.getElementById('headerWifiStats').classList.toggle('active', mode === 'wifi');
-    document.getElementById('headerBtStats').classList.toggle('active', mode === 'bluetooth');
+    // Hide signal meter
+    document.getElementById('signalMeter')?.classList.remove('active');
 
     // Show/hide dashboard buttons in nav bar
-    document.getElementById('adsbDashboardBtn').style.display = mode === 'aircraft' ? 'inline-flex' : 'none';
-    document.getElementById('satelliteDashboardBtn').style.display = mode === 'satellite' ? 'inline-flex' : 'none';
+    document.getElementById('adsbDashboardBtn')?.classList.toggle('active', mode === 'aircraft');
+    document.getElementById('satelliteDashboardBtn')?.classList.toggle('active', mode === 'satellite');
 
     // Update active mode indicator
     const modeNames = {
@@ -175,9 +157,9 @@ function switchMode(mode) {
         'satellite': 'SATELLITE',
         'wifi': 'WIFI',
         'bluetooth': 'BLUETOOTH',
-        'listening': 'LISTENING POST',
         'tscm': 'TSCM',
-        'aprs': 'APRS'
+        'aprs': 'APRS',
+        'meshtastic': 'MESHTASTIC'
     };
     document.getElementById('activeModeIndicator').innerHTML = '<span class="pulse-dot"></span>' + modeNames[mode];
 
@@ -189,15 +171,14 @@ function switchMode(mode) {
         window.closeMobileDrawer();
     }
 
-    // Toggle layout containers
-    document.getElementById('wifiLayoutContainer').style.display = mode === 'wifi' ? 'flex' : 'none';
-    document.getElementById('btLayoutContainer').style.display = mode === 'bluetooth' ? 'flex' : 'none';
+    // Toggle layout containers via class
+    document.getElementById('wifiLayoutContainer')?.classList.toggle('active', mode === 'wifi');
+    document.getElementById('btLayoutContainer')?.classList.toggle('active', mode === 'bluetooth');
 
     // Respect the "Show Radar Display" checkbox for aircraft mode
     const showRadar = document.getElementById('adsbEnableMap')?.checked;
-    document.getElementById('aircraftVisuals').style.display = (mode === 'aircraft' && showRadar) ? 'grid' : 'none';
-    document.getElementById('satelliteVisuals').style.display = mode === 'satellite' ? 'block' : 'none';
-    document.getElementById('listeningPostVisuals').style.display = mode === 'listening' ? 'grid' : 'none';
+    document.getElementById('aircraftVisuals')?.classList.toggle('active', mode === 'aircraft' && showRadar);
+    document.getElementById('satelliteVisuals')?.classList.toggle('active', mode === 'satellite');
 
     // Update output panel title based on mode
     const titles = {
@@ -207,40 +188,35 @@ function switchMode(mode) {
         'satellite': 'Satellite Monitor',
         'wifi': 'WiFi Scanner',
         'bluetooth': 'Bluetooth Scanner',
-        'listening': 'Listening Post'
+        'meshtastic': 'Meshtastic Mesh Monitor'
     };
     document.getElementById('outputTitle').textContent = titles[mode] || 'Signal Monitor';
 
     // Show/hide Device Intelligence for modes that use it
+    const hideRecon = (mode === 'satellite' || mode === 'aircraft');
     const reconBtn = document.getElementById('reconBtn');
     const intelBtn = document.querySelector('[onclick="exportDeviceDB()"]');
-    if (mode === 'satellite' || mode === 'aircraft' || mode === 'listening') {
-        document.getElementById('reconPanel').style.display = 'none';
-        if (reconBtn) reconBtn.style.display = 'none';
-        if (intelBtn) intelBtn.style.display = 'none';
-    } else {
-        if (reconBtn) reconBtn.style.display = 'inline-block';
-        if (intelBtn) intelBtn.style.display = 'inline-block';
-        if (typeof reconEnabled !== 'undefined' && reconEnabled) {
-            document.getElementById('reconPanel').style.display = 'block';
-        }
-    }
+    document.getElementById('reconPanel')?.classList.toggle('active', !hideRecon && typeof reconEnabled !== 'undefined' && reconEnabled);
+    if (reconBtn) reconBtn.classList.toggle('hidden', hideRecon);
+    if (intelBtn) intelBtn.classList.toggle('hidden', hideRecon);
 
     // Show RTL-SDR device section for modes that use it
-    document.getElementById('rtlDeviceSection').style.display =
-        (mode === 'pager' || mode === 'sensor' || mode === 'aircraft' || mode === 'listening') ? 'block' : 'none';
+    const showRtl = (mode === 'pager' || mode === 'sensor' || mode === 'aircraft');
+    document.getElementById('rtlDeviceSection')?.classList.toggle('active', showRtl);
 
     // Toggle mode-specific tool status displays
-    document.getElementById('toolStatusPager').style.display = (mode === 'pager') ? 'grid' : 'none';
-    document.getElementById('toolStatusSensor').style.display = (mode === 'sensor') ? 'grid' : 'none';
-    document.getElementById('toolStatusAircraft').style.display = (mode === 'aircraft') ? 'grid' : 'none';
+    document.getElementById('toolStatusPager')?.classList.toggle('active', mode === 'pager');
+    document.getElementById('toolStatusSensor')?.classList.toggle('active', mode === 'sensor');
+    document.getElementById('toolStatusAircraft')?.classList.toggle('active', mode === 'aircraft');
 
     // Hide waterfall and output console for modes with their own visualizations
-    document.querySelector('.waterfall-container').style.display =
-        (mode === 'satellite' || mode === 'listening' || mode === 'aircraft' || mode === 'wifi' || mode === 'bluetooth') ? 'none' : 'block';
-    document.getElementById('output').style.display =
-        (mode === 'satellite' || mode === 'aircraft' || mode === 'wifi' || mode === 'bluetooth') ? 'none' : 'block';
-    document.querySelector('.status-bar').style.display = (mode === 'satellite') ? 'none' : 'flex';
+    const fullVisualModes = ['satellite', 'aircraft', 'wifi', 'bluetooth', 'meshtastic', 'aprs', 'tscm', 'spystations'];
+    const hideConsole = fullVisualModes.includes(mode);
+    document.querySelector('.waterfall-container')?.classList.toggle('active', !hideConsole);
+    document.getElementById('output')?.classList.toggle('active', !hideConsole);
+
+    const hideStatusBar = ['satellite', 'tscm', 'meshtastic', 'aprs', 'spystations'].includes(mode);
+    document.querySelector('.status-bar')?.classList.toggle('active', !hideStatusBar);
 
     // Load interfaces and initialize visualizations when switching modes
     if (mode === 'wifi') {
@@ -256,11 +232,8 @@ function switchMode(mode) {
     } else if (mode === 'satellite') {
         if (typeof initPolarPlot === 'function') initPolarPlot();
         if (typeof initSatelliteList === 'function') initSatelliteList();
-    } else if (mode === 'listening') {
-        if (typeof checkScannerTools === 'function') checkScannerTools();
-        if (typeof checkAudioTools === 'function') checkAudioTools();
-        if (typeof populateScannerDeviceSelect === 'function') populateScannerDeviceSelect();
-        if (typeof populateAudioDeviceSelect === 'function') populateAudioDeviceSelect();
+    } else if (mode === 'meshtastic') {
+        if (typeof Meshtastic !== 'undefined' && Meshtastic.init) Meshtastic.init();
     }
 }
 
@@ -274,10 +247,10 @@ function toggleSection(el) {
 
 function toggleTheme() {
     const html = document.documentElement;
-    const currentTheme = html.getAttribute('data-theme');
+    const currentTheme = html.getAttribute('data-theme') || 'dark';
     const newTheme = currentTheme === 'light' ? 'dark' : 'light';
     html.setAttribute('data-theme', newTheme);
-    localStorage.setItem('theme', newTheme);
+    localStorage.setItem('intercept-theme', newTheme);
 
     // Update button text
     const btn = document.getElementById('themeToggle');
@@ -287,7 +260,7 @@ function toggleTheme() {
 }
 
 function loadTheme() {
-    const savedTheme = localStorage.getItem('theme') || 'dark';
+    const savedTheme = localStorage.getItem('intercept-theme') || 'dark';
     document.documentElement.setAttribute('data-theme', savedTheme);
     const btn = document.getElementById('themeToggle');
     if (btn) {
@@ -401,7 +374,7 @@ function showInfo(text) {
 
     const infoEl = document.createElement('div');
     infoEl.className = 'info-msg';
-    infoEl.style.cssText = 'padding: 12px 15px; margin-bottom: 8px; background: #0a0a0a; border: 1px solid #1a1a1a; border-left: 2px solid #00d4ff; font-family: "JetBrains Mono", monospace; font-size: 11px; color: #888; word-break: break-all;';
+    infoEl.style.cssText = 'padding: 12px 15px; margin-bottom: 8px; background: #0a0a0a; border: 1px solid #1a1a1a; border-left: 2px solid var(--accent-cyan); font-family: "Roboto Condensed", "Arial Narrow", sans-serif; font-size: 11px; color: #888; word-break: break-all;';
     infoEl.textContent = text;
     output.insertBefore(infoEl, output.firstChild);
 }
@@ -415,95 +388,9 @@ function showError(text) {
 
     const errorEl = document.createElement('div');
     errorEl.className = 'error-msg';
-    errorEl.style.cssText = 'padding: 12px 15px; margin-bottom: 8px; background: #1a0a0a; border: 1px solid #2a1a1a; border-left: 2px solid #ff3366; font-family: "JetBrains Mono", monospace; font-size: 11px; color: #ff6688; word-break: break-all;';
+    errorEl.style.cssText = 'padding: 12px 15px; margin-bottom: 8px; background: #1a0a0a; border: 1px solid #2a1a1a; border-left: 2px solid #ff3366; font-family: "Roboto Condensed", "Arial Narrow", sans-serif; font-size: 11px; color: #ff6688; word-break: break-all;';
     errorEl.textContent = '⚠ ' + text;
     output.insertBefore(errorEl, output.firstChild);
-}
-
-// ============== OBSERVER LOCATION ==============
-
-function saveObserverLocation() {
-    const lat = parseFloat(document.getElementById('adsbObsLat')?.value || document.getElementById('obsLat')?.value);
-    const lon = parseFloat(document.getElementById('adsbObsLon')?.value || document.getElementById('obsLon')?.value);
-
-    if (!isNaN(lat) && !isNaN(lon)) {
-        observerLocation = { lat, lon };
-        localStorage.setItem('observerLocation', JSON.stringify(observerLocation));
-
-        // Sync both input sets
-        const adsbLat = document.getElementById('adsbObsLat');
-        const adsbLon = document.getElementById('adsbObsLon');
-        const satLat = document.getElementById('obsLat');
-        const satLon = document.getElementById('obsLon');
-
-        if (adsbLat) adsbLat.value = lat.toFixed(4);
-        if (adsbLon) adsbLon.value = lon.toFixed(4);
-        if (satLat) satLat.value = lat.toFixed(4);
-        if (satLon) satLon.value = lon.toFixed(4);
-    }
-}
-
-function useGeolocation() {
-    if ('geolocation' in navigator) {
-        navigator.geolocation.getCurrentPosition(
-            (position) => {
-                const lat = position.coords.latitude;
-                const lon = position.coords.longitude;
-
-                observerLocation = { lat, lon };
-                localStorage.setItem('observerLocation', JSON.stringify(observerLocation));
-
-                // Update all input fields
-                const adsbLat = document.getElementById('adsbObsLat');
-                const adsbLon = document.getElementById('adsbObsLon');
-                const satLat = document.getElementById('obsLat');
-                const satLon = document.getElementById('obsLon');
-
-                if (adsbLat) adsbLat.value = lat.toFixed(4);
-                if (adsbLon) adsbLon.value = lon.toFixed(4);
-                if (satLat) satLat.value = lat.toFixed(4);
-                if (satLon) satLon.value = lon.toFixed(4);
-
-                showInfo(`Location set to ${lat.toFixed(4)}, ${lon.toFixed(4)}`);
-            },
-            (error) => {
-                showError('Geolocation failed: ' + error.message);
-            }
-        );
-    } else {
-        showError('Geolocation not supported by browser');
-    }
-}
-
-// ============== EXPORT FUNCTIONS ==============
-
-function exportCSV() {
-    if (allMessages.length === 0) {
-        alert('No messages to export');
-        return;
-    }
-    const headers = ['Timestamp', 'Protocol', 'Address', 'Function', 'Type', 'Message'];
-    const csv = [headers.join(',')];
-    allMessages.forEach(msg => {
-        const row = [
-            msg.timestamp || '',
-            msg.protocol || '',
-            msg.address || '',
-            msg.function || '',
-            msg.msg_type || '',
-            '"' + (msg.message || '').replace(/"/g, '""') + '"'
-        ];
-        csv.push(row.join(','));
-    });
-    downloadFile(csv.join('\n'), 'intercept_messages.csv', 'text/csv');
-}
-
-function exportJSON() {
-    if (allMessages.length === 0) {
-        alert('No messages to export');
-        return;
-    }
-    downloadFile(JSON.stringify(allMessages, null, 2), 'intercept_messages.json', 'application/json');
 }
 
 // ============== INITIALIZATION ==============
@@ -539,17 +426,8 @@ function initMobileNav() {
         }
     }
 
-    // Handle both click and touch events for better mobile compatibility
-    hamburgerBtn.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        toggleDrawer();
-    });
-
-    overlay.addEventListener('click', (e) => {
-        e.preventDefault();
-        closeDrawer();
-    });
+    hamburgerBtn.addEventListener('click', toggleDrawer);
+    overlay.addEventListener('click', closeDrawer);
 
     // Close drawer when resizing to desktop
     window.addEventListener('resize', () => {
@@ -584,12 +462,14 @@ function initApp() {
     // Load theme
     loadTheme();
 
-    // Start clock
+    // Start clock and init time settings
+    initTimeSettings();
     updateHeaderClock();
+    window._navClockStarted = true;  // Prevent nav.html from starting a duplicate interval
     setInterval(updateHeaderClock, 1000);
-
-    // Start stats sync
-    setInterval(syncHeaderStats, 500);
+    if (typeof InterceptTime !== 'undefined' && InterceptTime.onChange) {
+        InterceptTime.onChange(updateHeaderClock);
+    }
 
     // Load bias-T setting
     loadBiasTSetting();
@@ -614,10 +494,12 @@ function initApp() {
         });
     });
 
-    // Collapse all sections by default (except SDR Device which is first)
-    document.querySelectorAll('.section').forEach((section, index) => {
-        if (index > 0) {
+    // Collapse sidebar menu sections by default, but skip headerless utility blocks.
+    document.querySelectorAll('.sidebar .section').forEach((section) => {
+        if (section.querySelector('h3')) {
             section.classList.add('collapsed');
+        } else {
+            section.classList.remove('collapsed');
         }
     });
 
