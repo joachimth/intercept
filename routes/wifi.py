@@ -708,17 +708,19 @@ def start_wifi_scan():
         logger.info(f"Running: {' '.join(cmd)}")
 
         try:
-            app_module.wifi_process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            # airodump-ng draws its interactive screen on stdout. Nothing reads it, so a
+            # pipe would fill up within seconds and block the process before it ever
+            # writes the CSV file - the scan then finds nothing.
+            app_module.wifi_process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
             time.sleep(0.5)
 
             if app_module.wifi_process.poll() is not None:
                 stderr_output = app_module.wifi_process.stderr.read().decode("utf-8", errors="replace").strip()
-                stdout_output = app_module.wifi_process.stdout.read().decode("utf-8", errors="replace").strip()
                 exit_code = app_module.wifi_process.returncode
                 app_module.wifi_process = None
 
-                error_msg = stderr_output or stdout_output or f"Process exited with code {exit_code}"
+                error_msg = stderr_output or f"Process exited with code {exit_code}"
                 error_msg = re.sub(r"\x1b\[[0-9;]*m", "", error_msg)
 
                 if "No such device" in error_msg or "No such interface" in error_msg:
@@ -864,7 +866,8 @@ def capture_handshake():
         ]
 
         try:
-            app_module.wifi_process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            # Output is never read here, so discard it instead of letting the pipes fill up.
+            app_module.wifi_process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             app_module.wifi_queue.put({"type": "info", "text": f"Capturing handshakes for {target_bssid}"})
             return jsonify({"status": "started", "capture_file": capture_path + "-01.cap"})
         except Exception as e:
@@ -1038,7 +1041,8 @@ def capture_pmkid():
             cmd.extend(["-c", str(channel)])
 
         try:
-            pmkid_process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            # Output is never read here, so discard it instead of letting the pipes fill up.
+            pmkid_process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return jsonify({"status": "started", "file": capture_path})
         except FileNotFoundError:
             return api_error("hcxdumptool not found.")
