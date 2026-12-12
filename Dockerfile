@@ -3,6 +3,19 @@
 # Multi-stage build: builder compiles tools, runtime keeps only what's needed
 
 ###############################################################################
+# Optional pre-build hook — empty by default
+#
+# A local build can replace this stage with its own directory:
+#   docker build --build-context prebuild=/path/to/dir .
+# If that directory holds builder-hook.sh, it runs in the builder before any
+# tool is compiled. Use it to install vendor SDKs that cannot be shipped in
+# the public image (e.g. the SDRplay API), so that AIS-catcher, dumpvdl2 and
+# SatDump are compiled with support for them. Anything the hook puts under
+# /staging is copied into the runtime image.
+###############################################################################
+FROM scratch AS prebuild
+
+###############################################################################
 # Stage 1: Builder — compile all tools from source
 ###############################################################################
 FROM python:3.11-slim AS builder
@@ -45,6 +58,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Create staging directory for all built artifacts
 RUN mkdir -p /staging/usr/bin /staging/usr/local/bin /staging/usr/local/lib /staging/opt
+
+# Run the optional pre-build hook (no-op unless a prebuild context is supplied)
+RUN --mount=type=bind,from=prebuild,target=/prebuild \
+    if [ -f /prebuild/builder-hook.sh ]; then sh /prebuild/builder-hook.sh; fi
 
 # Build dump1090
 RUN cd /tmp \
