@@ -87,7 +87,7 @@ const WeatherSat = (function() {
     function init() {
         // Sync timezone selector with global setting
         const tzSel = document.getElementById('wxsatTimezone');
-        if (tzSel && typeof InterceptTime !== 'undefined') tzSel.value = InterceptTime.getTimezone();
+        if (tzSel && typeof InterceptTime !== 'undefined') InterceptTime.syncTimezoneSelect(tzSel);
 
         if (initialized) {
             checkStatus();
@@ -105,8 +105,7 @@ const WeatherSat = (function() {
         // Listen for global timezone/format changes
         if (typeof InterceptTime !== 'undefined') {
             InterceptTime.onChange(() => {
-                const sel = document.getElementById('wxsatTimezone');
-                if (sel) sel.value = InterceptTime.getTimezone();
+                InterceptTime.syncTimezoneSelect(document.getElementById('wxsatTimezone'));
                 applyPassFilter();
                 renderGallery();
                 updateTimelineLabels();

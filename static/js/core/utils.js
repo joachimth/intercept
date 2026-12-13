@@ -80,12 +80,31 @@ const InterceptTime = (function() {
         'US/Pacific': 'PT',
     };
 
-    // Until the operator chooses otherwise, show the browser's own time zone
-    // and clock format: the machine running the browser is where they are.
-    let _timezone = localStorage.getItem('interceptTimezone') || 'local';
+    // Until the operator chooses otherwise in Settings, use what the server
+    // was configured with (INTERCEPT_TIMEZONE / INTERCEPT_TIME_FORMAT), and
+    // failing that the browser's own time zone and clock format: the machine
+    // running the browser is where they are.
+    const _defaults = (typeof window !== 'undefined' && window.INTERCEPT_TIME_DEFAULTS) || {};
+    const _defaultTimezone = _isZone(_defaults.timezone) ? _defaults.timezone : 'local';
+    const _storedTimezone = localStorage.getItem('interceptTimezone');
+    let _timezone = _isZone(_storedTimezone) ? _storedTimezone : _defaultTimezone;
     const _storedHour12 = localStorage.getItem('interceptHour12');
-    let _hour12 = _storedHour12 === null ? _browserHour12() : _storedHour12 === 'true';
+    let _hour12 = _storedHour12 !== null ? _storedHour12 === 'true'
+        : typeof _defaults.hour12 === 'boolean' ? _defaults.hour12
+        : _browserHour12();
     const _listeners = [];
+
+    /** A zone from the list above, or any IANA name the browser knows. */
+    function _isZone(tz) {
+        if (!tz || typeof tz !== 'string') return false;
+        if (TZ_MAP.hasOwnProperty(tz)) return true;
+        try {
+            new Intl.DateTimeFormat(undefined, { timeZone: tz });
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
 
     function _browserHour12() {
         try {
@@ -95,10 +114,10 @@ const InterceptTime = (function() {
         }
     }
 
-    /** The browser's own zone abbreviation, e.g. "BST" or "GMT+2". */
-    function _browserZoneLabel() {
+    /** A zone's abbreviation now, e.g. "BST" or "GMT+2"; the browser's own zone if none is given. */
+    function _zoneLabel(iana) {
         try {
-            const part = new Intl.DateTimeFormat(undefined, { timeZoneName: 'short' })
+            const part = new Intl.DateTimeFormat(undefined, { timeZoneName: 'short', timeZone: iana })
                 .formatToParts(new Date()).find((p) => p.type === 'timeZoneName');
             return part ? part.value : '';
         } catch (e) {
@@ -108,11 +127,29 @@ const InterceptTime = (function() {
 
     function getTimezone() { return _timezone; }
     function getHour12() { return _hour12; }
-    function getIANA() { return TZ_MAP[_timezone]; }
-    function getLabel() { return _timezone === 'local' ? _browserZoneLabel() : (TZ_LABELS[_timezone] || ''); }
+    function getDefaultTimezone() { return _defaultTimezone; }
+    function getIANA() { return TZ_MAP.hasOwnProperty(_timezone) ? TZ_MAP[_timezone] : _timezone; }
+    function getLabel() {
+        if (_timezone === 'local') return _zoneLabel();
+        return TZ_LABELS[_timezone] || _zoneLabel(_timezone);
+    }
+
+    /**
+     * Point a time zone <select> at the current zone, adding an entry for a
+     * zone that is not in its list (one the server was configured with).
+     */
+    function syncTimezoneSelect(select) {
+        if (!select) return;
+        for (const tz of [_defaultTimezone, _timezone]) {
+            if (![...select.options].some((o) => o.value === tz)) {
+                select.add(new Option(tz.replace(/_/g, ' '), tz));
+            }
+        }
+        select.value = _timezone;
+    }
 
     function setTimezone(tz) {
-        if (!TZ_MAP.hasOwnProperty(tz)) return;
+        if (!_isZone(tz)) return;
         _timezone = tz;
         localStorage.setItem('interceptTimezone', tz);
         // Migrate weather-sat specific key
@@ -262,12 +299,41 @@ const InterceptTime = (function() {
     }
 
     return {
-        getTimezone, getHour12, getIANA, getLabel,
-        setTimezone, setHour12, onChange,
+        getTimezone, getDefaultTimezone, getHour12, getIANA, getLabel,
+        setTimezone, setHour12, onChange, syncTimezoneSelect,
         format, shortTime, fullTime, dateTime, dateOnly, tzSuffix,
         parse, relative, absolute, relTimeHtml, refreshRelative, startRelativeClock,
         TZ_MAP, TZ_LABELS,
     };
+})();
+
+// Much of the interface formats times with Date.toLocale*String directly.
+// Give those calls the chosen zone and clock format too, wherever the caller
+// did not ask for a particular one, so every time on the page agrees.
+(function applyTimePreferenceToDate() {
+    if (typeof Date === 'undefined' || Date.prototype.__interceptTime) return;
+    function wrap(name, withClock) {
+        const original = Date.prototype[name];
+        Date.prototype[name] = function(locales, options) {
+            const opts = Object.assign({}, options);
+            if (withClock && opts.hour12 === undefined && opts.hourCycle === undefined) {
+                opts.hour12 = InterceptTime.getHour12();
+            }
+            if (opts.timeZone === undefined) {
+                const iana = InterceptTime.getIANA();
+                if (iana) opts.timeZone = iana;
+            }
+            try {
+                return original.call(this, locales, opts);
+            } catch (e) {
+                return original.call(this, locales, options);
+            }
+        };
+    }
+    wrap('toLocaleString', true);
+    wrap('toLocaleTimeString', true);
+    wrap('toLocaleDateString', false);
+    Object.defineProperty(Date.prototype, '__interceptTime', { value: true });
 })();
 
 if (typeof document !== 'undefined') {

@@ -1004,6 +1004,31 @@ def _get_env_bool(key: str, default: bool) -> bool:
 
 
 # Logging configuration
+def _time_format(value: str) -> str:
+    """'12', '24', or '' (leave it to the browser)."""
+    value = value.strip().lower().removesuffix("h")
+    return value if value in ("12", "24") else ""
+
+
+def _timezone(value: str) -> str:
+    """An IANA zone name, 'UTC', 'local', or '' (leave it to the browser)."""
+    value = value.strip()
+    if value.lower() in ("", "local", "utc"):
+        return value.lower() if value.lower() != "utc" else "UTC"
+    try:
+        from zoneinfo import ZoneInfo
+
+        ZoneInfo(value)
+    except Exception:
+        return ""
+    return value
+
+
+# Clock shown in the interface until the operator picks one in Settings.
+# Unset, each browser uses its own zone and its own 12/24-hour convention.
+DEFAULT_TIME_FORMAT = _time_format(_get_env("TIME_FORMAT", ""))
+DEFAULT_TIMEZONE = _timezone(_get_env("TIMEZONE", ""))
+
 _log_level_str = _get_env("LOG_LEVEL", "WARNING").upper()
 LOG_LEVEL = getattr(logging, _log_level_str, logging.WARNING)
 LOG_FORMAT = _get_env("LOG_FORMAT", "%(asctime)s - %(levelname)s - %(message)s")

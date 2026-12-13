@@ -223,6 +223,7 @@ def version_static_urls(endpoint: str, values: dict) -> None:
 @app.context_processor
 def inject_offline_settings():
     """Inject offline settings into all templates."""
+    import config as app_config
     from utils.database import get_setting
 
     # Privacy-first defaults: keep dashboard assets/fonts local to avoid
@@ -244,7 +245,11 @@ def inject_offline_settings():
             "fonts_source": fonts_source,
             "tile_provider": get_setting("offline.tile_provider", "esri_world"),
             "tile_server_url": get_setting("offline.tile_server_url", ""),
-        }
+        },
+        "time_defaults": {
+            "timezone": app_config.DEFAULT_TIMEZONE,
+            "hour12": {"12": True, "24": False}.get(app_config.DEFAULT_TIME_FORMAT),
+        },
     }
 
 
