@@ -1159,6 +1159,16 @@ def _convert_to_bytes(value) -> bytes | None:
     return None
 
 
+def _to_int_or_none(value) -> int | None:
+    """Coerce a signal level to int; scanners report it as int, float or text ("-45")."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return None
+
+
 def ingest_ble_dict(data: dict) -> DeviceSession:
     """
     Ingest BLE observation from dictionary.
@@ -1171,7 +1181,7 @@ def ingest_ble_dict(data: dict) -> DeviceSession:
         else data.get("timestamp", datetime.now()),
         addr=data.get("addr", data.get("mac", "")).upper(),
         addr_type=data.get("addr_type", "unknown"),
-        rssi=data.get("rssi"),
+        rssi=_to_int_or_none(data.get("rssi")),
         tx_power=data.get("tx_power"),
         adv_type=data.get("adv_type", "unknown"),
         adv_flags=data.get("adv_flags"),
@@ -1202,7 +1212,7 @@ def ingest_wifi_dict(data: dict) -> DeviceSession:
         bssid=data.get("bssid"),
         ssid=data.get("ssid"),
         frame_type=data.get("frame_type", "unknown"),
-        rssi=data.get("rssi"),
+        rssi=_to_int_or_none(data.get("rssi")),
         channel=data.get("channel"),
         bandwidth=data.get("bandwidth"),
         encryption=data.get("encryption"),
