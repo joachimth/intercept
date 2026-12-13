@@ -201,6 +201,13 @@ RUN cd /tmp \
     && cp /tmp/gopath/bin/rtlamr /staging/usr/bin/rtlamr \
     && rm -rf /usr/local/go /tmp/gopath
 
+# Build soapy_iq_stream: I/Q capture for the waterfall that can be retuned
+# without closing the receiver (rx_sdr has to be restarted for every retune).
+COPY tools/soapy_iq_stream.c /tmp/soapy_iq_stream.c
+RUN gcc -O2 -Wall -o /staging/usr/local/bin/soapy_iq_stream /tmp/soapy_iq_stream.c -lSoapySDR \
+    && /staging/usr/local/bin/soapy_iq_stream -h 2>&1 | grep -q Usage \
+    && rm /tmp/soapy_iq_stream.c
+
 ###############################################################################
 # Stage 2: Runtime — lean image with only runtime dependencies
 ###############################################################################
