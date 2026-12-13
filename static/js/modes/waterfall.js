@@ -33,6 +33,16 @@ const Waterfall = (function () {
     let _wfCtx = null;
     let _peakLine = null;
     let _lastBins = null;
+    let _pendingFrames = [];
+    let _frameRaf = null;
+    let _packedLut = null;
+    let _packedLutName = '';
+    let _rowImage = null;
+    let _rowPixels = null;
+    let _rowBinIndex = null;
+    let _rowBinCount = 0;
+    let _smeterWidth = '';
+    let _smeterLabel = '';
 
     let _startMhz = 98.8;
     let _endMhz = 101.2;
@@ -562,11 +572,6 @@ const Waterfall = (function () {
         ]);
     }
 
-    function _colorize(val, lut) {
-        const idx = Math.max(0, Math.min(255, Math.round(val * 255)));
-        return [lut[idx * 3], lut[idx * 3 + 1], lut[idx * 3 + 2]];
-    }
-
     function _parseFrame(buf) {
         if (!buf || buf.byteLength < 11) return null;
         const view = new DataView(buf);
@@ -788,8 +793,14 @@ const Waterfall = (function () {
     function _setSmeter(levelPct, text) {
         const bar = document.getElementById('wfSmeterBar');
         const label = document.getElementById('wfSmeterText');
-        if (bar) bar.style.width = `${_clamp(levelPct, 0, 100).toFixed(1)}%`;
-        if (label) label.textContent = text || 'S0';
+        // Called on every animation frame while monitoring: only write to the
+        // DOM when the reading changes (whole percent), not 60 times a second.
+        const width = `${Math.round(_clamp(levelPct, 0, 100))}%`;
+        const shown = text || 'S0';
+        if (bar && width !== _smeterWidth) bar.style.width = width;
+        if (label && shown !== _smeterLabel) label.textContent = shown;
+        _smeterWidth = width;
+        _smeterLabel = shown;
     }
 
     function _stopSmeter() {
@@ -1387,6 +1398,62 @@ const Waterfall = (function () {
         _drawCenterLine(width, height);
     }
 
+    // Every frame carries its frequency range. Rebuilding the axis, band strip
+    // and readout for each one meant ~25 DOM rebuilds a second for a range
+    // that only changes on a retune.
+    function _setDisplayedRange(startMhz, endMhz) {
+        if (Math.abs(startMhz - _startMhz) < 1e-6 && Math.abs(endMhz - _endMhz) < 1e-6) return;
+        _startMhz = startMhz;
+        _endMhz = endMhz;
+        _drawFreqAxis();
+    }
+
+    // Frames are drawn once per display refresh instead of as they arrive:
+    // each one becomes a waterfall row, and only the newest is drawn as the
+    // spectrum. A hidden tab gets no refresh, so the backlog is capped.
+    const MAX_PENDING_FRAMES = 8;
+
+    function _queueFrame(bins) {
+        _pendingFrames.push(bins);
+        if (_pendingFrames.length > MAX_PENDING_FRAMES) {
+            _pendingFrames.splice(0, _pendingFrames.length - MAX_PENDING_FRAMES);
+        }
+        if (_frameRaf === null) _frameRaf = requestAnimationFrame(_flushFrames);
+    }
+
+    function _flushFrames() {
+        _frameRaf = null;
+        const frames = _pendingFrames;
+        _pendingFrames = [];
+        if (frames.length === 0) return;
+        for (let i = 0; i < frames.length; i += 1) _scrollWaterfall(frames[i]);
+        _drawSpectrum(frames[frames.length - 1]);
+    }
+
+    function _clearPendingFrames() {
+        _pendingFrames = [];
+        if (_frameRaf !== null) {
+            cancelAnimationFrame(_frameRaf);
+            _frameRaf = null;
+        }
+    }
+
+    // One packed RGBA value per level, so a row is a table lookup per pixel.
+    function _packedPalette(name) {
+        if (_packedLutName === name && _packedLut) return _packedLut;
+        const lut = PALETTES[name] || PALETTES.turbo;
+        const bytes = new Uint8ClampedArray(256 * 4);
+        for (let i = 0; i < 256; i += 1) {
+            bytes[i * 4] = lut[i * 3];
+            bytes[i * 4 + 1] = lut[i * 3 + 1];
+            bytes[i * 4 + 2] = lut[i * 3 + 2];
+            bytes[i * 4 + 3] = 255;
+        }
+        _packedLut = new Uint32Array(bytes.buffer);
+        _packedLutName = name;
+        return _packedLut;
+    }
+
     function _scrollWaterfall(bins) {
         if (!_wfCtx || !_wfCanvas || !bins || bins.length === 0) return;
 
@@ -1397,21 +1464,24 @@ const Waterfall = (function () {
         // Shift existing image down by 1px using GPU copy (avoids expensive readback).
         _wfCtx.drawImage(_wfCanvas, 0, 0, width, height - 1, 0, 1, width, height - 1);
 
-        const lut = PALETTES[_palette] || PALETTES.turbo;
-        const row = _wfCtx.createImageData(width, 1);
-        const data = row.data;
         const n = bins.length;
-        for (let x = 0; x < width; x += 1) {
-            const idx = Math.round((x / (width - 1)) * (n - 1));
-            const val = bins[idx] / 255;
-            const [r, g, b] = _colorize(val, lut);
-            const off = x * 4;
-            data[off] = r;
-            data[off + 1] = g;
-            data[off + 2] = b;
-            data[off + 3] = 255;
+        if (!_rowImage || _rowImage.width !== width) {
+            _rowImage = _wfCtx.createImageData(width, 1);
+            _rowPixels = new Uint32Array(_rowImage.data.buffer);
+            _rowBinIndex = null;
         }
-        _wfCtx.putImageData(row, 0, 0);
+        if (!_rowBinIndex || _rowBinCount !== n) {
+            _rowBinIndex = new Uint16Array(width);
+            const scale = width > 1 ? (n - 1) / (width - 1) : 0;
+            for (let x = 0; x < width; x += 1) _rowBinIndex[x] = Math.round(x * scale);
+            _rowBinCount = n;
+        }
+
+        const lut = _packedPalette(_palette);
+        const pixels = _rowPixels;
+        const index = _rowBinIndex;
+        for (let x = 0; x < width; x += 1) pixels[x] = lut[bins[index[x]]];
+        _wfCtx.putImageData(_rowImage, 0, 0);
     }
 
     function _drawBandStrip() {
@@ -2224,15 +2294,12 @@ const Waterfall = (function () {
         const startFreq = Number(msg.start_freq);
         const endFreq = Number(msg.end_freq);
         if (Number.isFinite(startFreq) && Number.isFinite(endFreq) && endFreq > startFreq) {
-            _startMhz = startFreq;
-            _endMhz = endFreq;
-            _drawFreqAxis();
+            _setDisplayedRange(startFreq, endFreq);
         }
 
         const bins = _normalizeSweepBins(msg.bins);
         if (!bins || bins.length === 0) return;
-        _drawSpectrum(bins);
-        _scrollWaterfall(bins);
+        _queueFrame(bins);
     }
 
     function _openSseStream() {
@@ -2289,13 +2356,10 @@ const Waterfall = (function () {
         if (!frame) return;
 
         if (frame.startMhz > 0 && frame.endMhz > frame.startMhz) {
-            _startMhz = frame.startMhz;
-            _endMhz = frame.endMhz;
-            _drawFreqAxis();
+            _setDisplayedRange(frame.startMhz, frame.endMhz);
         }
 
-        _drawSpectrum(frame.bins);
-        _scrollWaterfall(frame.bins);
+        _queueFrame(frame.bins);
     }
 
     function _onMessage(event) {
@@ -3058,6 +3122,7 @@ const Waterfall = (function () {
         _sseStartConfigKey = '';
         _running = false;
         _lastBins = null;
+        _clearPendingFrames();
         _updateRunButtons();
         if (!keepStatus) {
             _setStatus('Waterfall stopped');
@@ -3282,6 +3347,7 @@ const Waterfall = (function () {
         _pendingMonitorRetune = false;
         stopScan('Scan stopped', { silent: true });
         _lastBins = null;
+        _clearPendingFrames();
 
         if (_monitoring) {
             await stopMonitor({ resumeWaterfall: false });
