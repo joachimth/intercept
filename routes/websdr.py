@@ -510,6 +510,9 @@ def init_websdr_audio(app: Flask) -> None:
     @sock.route("/ws/kiwi-audio")
     def kiwi_audio_stream(ws):
         """WebSocket endpoint: proxy audio between browser and KiwiSDR."""
+        from utils.ws_socket import serialize_writes
+
+        serialize_writes(ws)
         logger.info("KiwiSDR audio client connected")
 
         try:

@@ -465,6 +465,9 @@ def init_ground_station_websocket(app) -> None:
     @sock.route("/ws/satellite_waterfall")
     def satellite_waterfall_ws(ws):
         """Stream binary waterfall frames from the active ground station IQ bus."""
+        from utils.ws_socket import serialize_writes
+
+        serialize_writes(ws)
         scheduler = _get_scheduler()
         wf_queue = scheduler.waterfall_queue
 
