@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 import socket as _socket_mod
 import threading
 from dataclasses import dataclass, field
@@ -592,11 +593,146 @@ def detect_gps_devices() -> list[dict]:
                 desc = _describe_device_macos(path)
                 devices.append({"path": path, "description": desc})
 
-    # Sort: devices with GPS-related descriptions first
-    gps_keywords = ("gps", "gnss", "u-blox", "ublox", "nmea", "sirf", "navigation")
-    devices.sort(key=lambda d: 0 if any(k in d["description"].lower() for k in gps_keywords) else 1)
+    # Say what each device is, as far as its USB identity tells, and list
+    # GNSS receivers first and known non-GPS devices last.
+    for d in devices:
+        usb = _usb_identity_linux(d["path"]) if system == "Linux" else {}
+        d["is_gps"] = classify_serial_device(d["description"], usb)
+    devices.sort(key=lambda d: {True: 0, None: 1, False: 2}[d["is_gps"]])
 
     return devices
+
+
+# USB vendors whose serial devices are GNSS receivers.
+_GPS_USB_VENDORS = {
+    "1546",  # u-blox
+    "091e",  # Garmin
+}
+_GPS_KEYWORDS = ("gps", "gnss", "u-blox", "ublox", "nmea", "sirf", "navigation", "globalsat", "bu-353")
+# Serial devices that are certainly something else. gpsd probes a port by
+# writing to it, which a Zigbee or Z-Wave coordinator, a LoRa node or a 3D
+# printer must not be subjected to.
+_NOT_GPS_KEYWORDS = (
+    "conbee", "zigbee", "z-wave", "zwave", "z-stick", "deconz", "skyconnect", "sonoff", "cc2531", "cc2652",
+    "thread", "meshtastic", "lora", "heltec", "t-beam", "arduino", "esp32", "espressif", "marlin", "bluetooth",
+    "modem", "j-link", "st-link", "cmsis-dap",
+)  # fmt: skip
+_NOT_GPS_USB_VENDORS = {
+    "1cf1",  # dresden elektronik (ConBee)
+    "0658",  # Sigma Designs (Z-Wave sticks)
+    "303a",  # Espressif
+    "2341",  # Arduino
+}
+_NMEA_SENTENCE = re.compile(rb"\$(?:G[PNLABQ]|BD|QZ)[A-Z]{3},[^\r\n]{0,90}\*[0-9A-Fa-f]{2}")
+_PROBE_BAUD_RATES = (9600, 4800, 38400, 115200)
+
+
+def _usb_identity_linux(path: str) -> dict[str, str]:
+    """USB vendor id and name strings of a serial device, from sysfs."""
+    import os
+
+    node = os.path.realpath(f"/sys/class/tty/{os.path.basename(path)}/device")
+    found: dict[str, str] = {}
+    for _ in range(4):
+        if os.path.isfile(os.path.join(node, "idVendor")):
+            for key in ("idVendor", "idProduct", "manufacturer", "product"):
+                try:
+                    with open(os.path.join(node, key)) as f:
+                        found[key] = f.read().strip()
+                except OSError:
+                    pass
+            break
+        parent = os.path.dirname(node)
+        if parent == node:
+            break
+        node = parent
+    return found
+
+
+def classify_serial_device(description: str, usb: dict[str, str] | None = None) -> bool | None:
+    """True for a GNSS receiver, False for something that certainly is not, None if unknown."""
+    usb = usb or {}
+    text = " ".join([description, usb.get("manufacturer", ""), usb.get("product", "")]).lower()
+    vendor = usb.get("idVendor", "").lower()
+    if vendor in _NOT_GPS_USB_VENDORS or any(k in text for k in _NOT_GPS_KEYWORDS):
+        return False
+    if vendor in _GPS_USB_VENDORS or any(k in text for k in _GPS_KEYWORDS):
+        return True
+    return None
+
+
+def probe_nmea(path: str, seconds_per_rate: float = 1.2) -> bool:
+    """Listen on a serial port for NMEA sentences, without writing to it.
+
+    A GNSS receiver talks unprompted, about once a second. The port is opened
+    read-only and each common baud rate is listened to briefly.
+    """
+    import os
+    import select
+    import termios
+    import time
+
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    except OSError:
+        return False
+    try:
+        for baud in _PROBE_BAUD_RATES:
+            try:
+                attrs = termios.tcgetattr(fd)
+                speed = getattr(termios, f"B{baud}")
+                attrs[0] = 0  # iflag: raw
+                attrs[1] = 0  # oflag
+                attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+                attrs[3] = 0  # lflag
+                attrs[4] = attrs[5] = speed
+                termios.tcsetattr(fd, termios.TCSANOW, attrs)
+                termios.tcflush(fd, termios.TCIFLUSH)
+            except (termios.error, OSError, AttributeError):
+                pass  # not a real tty (or a fixed-rate USB CDC device): just listen
+            heard = b""
+            deadline = time.monotonic() + seconds_per_rate
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([fd], [], [], 0.1)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(fd, 1024)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                heard = (heard + chunk)[-4096:]
+                if _NMEA_SENTENCE.search(heard):
+                    return True
+        return False
+    finally:
+        os.close(fd)
+
+
+def select_gps_device(devices: list[dict] | None = None) -> dict | None:
+    """The serial device that is a GNSS receiver, or None.
+
+    The first serial port is not necessarily the GPS: on a machine that also
+    has a Zigbee stick, gpsd was started on that instead and reported
+    "connected, no fix" for ever. A device is used when its USB identity says
+    it is a GNSS receiver, or when it is heard sending NMEA. Devices known to
+    be something else are never opened.
+    """
+    if devices is None:
+        devices = detect_gps_devices()
+    unknown = []
+    for device in devices:
+        verdict = device.get("is_gps")
+        if verdict is True:
+            return device
+        if verdict is None:
+            unknown.append(device)
+    for device in unknown:
+        if probe_nmea(device["path"]):
+            device["is_gps"] = True
+            return device
+    return None
 
 
 def _describe_device_linux(path: str) -> str:
