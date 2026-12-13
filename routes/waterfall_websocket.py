@@ -777,10 +777,26 @@ def init_waterfall_websocket(app: Flask):
                                 iq_retune_key = retune_key if use_retunable else None
                                 break  # Process started successfully
 
+                            # Everything it wrote, and how it ended: a tool
+                            # killed by a signal leaves no message of its own.
+                            exit_code = None
+                            with suppress(Exception):
+                                exit_code = iq_process.wait(timeout=2)
                             stderr_out = ""
                             if iq_process.stderr:
                                 with suppress(Exception):
-                                    stderr_out = iq_process.stderr.read().decode("utf-8", errors="replace").strip()
+                                    chunks = []
+                                    while True:
+                                        chunk = iq_process.stderr.read(65536)
+                                        if not chunk:
+                                            break
+                                        chunks.append(chunk)
+                                    stderr_out = b"".join(chunks).decode("utf-8", errors="replace").strip()
+                            if exit_code is None:
+                                safe_terminate(iq_process, timeout=IQ_STOP_TIMEOUT)
+                                stderr_out = f"{stderr_out} (did not exit; stopped)".strip()
+                            elif exit_code != 0:
+                                stderr_out = f"{stderr_out} (exit code {exit_code})".strip()
                             unregister_process(iq_process)
                             iq_process = None
                             attempt += 1

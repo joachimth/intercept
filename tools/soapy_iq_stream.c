@@ -23,6 +23,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -126,6 +127,13 @@ static int write_all(const uint8_t *data, size_t len)
                 if (stop_requested) return -1;
                 continue;
             }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                /* The reader gave us a non-blocking pipe: wait until it has room. */
+                struct pollfd room = {STDOUT_FILENO, POLLOUT, 0};
+                poll(&room, 1, 200);
+                if (stop_requested) return -1;
+                continue;
+            }
             return -1;
         }
         data += put;
@@ -188,6 +196,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "setFrequency failed: %s\n", SoapySDRDevice_lastError());
         goto done;
     }
+    fprintf(stderr, "device open, tuned to %.0f Hz\n", frequency);
     apply_gain(dev, channel, gain);
     if (bias_tee) {
         /* Drivers name this setting differently; one that lacks it ignores the write. */
@@ -228,6 +237,7 @@ int main(int argc, char **argv)
     fprintf(stderr, "streaming %.0f Hz at %.0f samples/s\n", frequency, sample_rate);
     rc = 0;
     int silent_reads = 0;
+    int read_errors = 0;
 
     while (!stop_requested) {
         if (stdin_open) stdin_open = poll_commands(dev, channel);
@@ -248,19 +258,33 @@ int main(int argc, char **argv)
         }
         if (got == SOAPY_SDR_OVERFLOW) continue;
         if (got < 0) {
-            fprintf(stderr, "readStream failed: %s\n", SoapySDR_errToStr(got));
-            rc = 1;
-            break;
+            /* Drivers report passing trouble (a restart after a retune, a
+             * dropped buffer) as an error; only a run of them is fatal. */
+            if (read_errors++ == 0) fprintf(stderr, "readStream: %s\n", SoapySDR_errToStr(got));
+            if (read_errors > 200) {
+                fprintf(stderr, "readStream keeps failing (%s), giving up\n", SoapySDR_errToStr(got));
+                rc = 1;
+                break;
+            }
+            usleep(10000);
+            continue;
         }
+        if (got == 0) continue;
         silent_reads = 0;
+        read_errors = 0;
 
         size_t count = (size_t)got * 2;
         for (size_t i = 0; i < count; i++) {
             float scaled = samples[i] * 127.5f + 127.5f;
             bytes[i] = scaled <= 0.0f ? 0 : (scaled >= 255.0f ? 255 : (uint8_t)scaled);
         }
-        if (write_all(bytes, count) != 0) break; /* reader went away, or we were told to stop */
+        if (write_all(bytes, count) != 0) {
+            /* The reader went away, or we were told to stop. */
+            if (!stop_requested) fprintf(stderr, "stopping: cannot write samples: %s\n", strerror(errno));
+            break;
+        }
     }
+    if (stop_requested) fprintf(stderr, "stopping: asked to stop\n");
 
     SoapySDRDevice_deactivateStream(dev, stream, 0, 0);
 
