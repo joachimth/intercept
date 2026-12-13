@@ -101,6 +101,20 @@ RUN cd /tmp \
     && DESTDIR=/staging make install \
     && rm -rf /tmp/rx_tools
 
+# Build libacars (required by dumpvdl2; acarsdec uses it to decode ACARS
+# applications such as ADS-C and CPDLC). Must come before acarsdec, which
+# only links it when pkg-config finds libacars-2 at configure time.
+RUN cd /tmp \
+    && git clone --depth 1 https://github.com/szpajder/libacars.git \
+    && cd libacars \
+    && mkdir build && cd build \
+    && cmake .. \
+    && make \
+    && make install \
+    && ldconfig \
+    && cp -a /usr/local/lib/libacars* /staging/usr/local/lib/ \
+    && rm -rf /tmp/libacars
+
 # Build acarsdec
 # Upstream hardcodes -march=native, which bakes the build host's ISA (AVX-512 on
 # the CI runners) into the binary and SIGILLs on older CPUs. Keep -Ofast, which
@@ -113,20 +127,9 @@ RUN cd /tmp \
     && mkdir build && cd build \
     && cmake .. -Drtl=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     && make \
+    && ldd acarsdec | grep -q libacars \
     && cp acarsdec /staging/usr/bin/acarsdec \
     && rm -rf /tmp/acarsdec
-
-# Build libacars (required by dumpvdl2)
-RUN cd /tmp \
-    && git clone --depth 1 https://github.com/szpajder/libacars.git \
-    && cd libacars \
-    && mkdir build && cd build \
-    && cmake .. \
-    && make \
-    && make install \
-    && ldconfig \
-    && cp -a /usr/local/lib/libacars* /staging/usr/local/lib/ \
-    && rm -rf /tmp/libacars
 
 # Build dumpvdl2 (VDL2 aircraft datalink decoder)
 RUN cd /tmp \
@@ -211,7 +214,8 @@ RUN cd /tmp \
 
 # Build rtlamr (utility meter decoder - requires Go)
 RUN cd /tmp \
-    && curl -fsSL "https://go.dev/dl/go1.22.5.linux-$(dpkg --print-architecture).tar.gz" | tar -C /usr/local -xz \
+    && curl -fsSL --retry 5 --retry-all-errors -o /tmp/go.tar.gz "https://go.dev/dl/go1.22.5.linux-$(dpkg --print-architecture).tar.gz" \
+    && tar -C /usr/local -xzf /tmp/go.tar.gz && rm /tmp/go.tar.gz \
     && export PATH="$PATH:/usr/local/go/bin" \
     && export GOPATH=/tmp/gopath \
     && go install github.com/bemasher/rtlamr@latest \
