@@ -897,7 +897,8 @@ def _scan_rf_signals(
     sweep_ranges: list[dict] | None = None,
 ) -> list[dict]:
     """
-    Scan for RF signals using SDR (rtl_power or hackrf_sweep).
+    Scan for RF signals using SDR (rtl_power, hackrf_sweep, or for other
+    SoapySDR receivers such as SDRplay the bundled soapy_iq_stream).
 
     Scans common surveillance frequency bands:
     - 88-108 MHz: FM broadcast (potential FM bugs)
@@ -944,9 +945,16 @@ def _scan_rf_signals(
         devices = SDRFactory.detect_devices()
         rtlsdr_available = any(d.sdr_type == SDRType.RTL_SDR for d in devices)
         hackrf_available = any(d.sdr_type == SDRType.HACKRF for d in devices)
+        # Receivers neither sweep tool can drive (SDRplay, Airspy, LimeSDR...)
+        soapy_devices = [d for d in devices if d.sdr_type not in (SDRType.RTL_SDR, SDRType.HACKRF)]
     except ImportError:
         rtlsdr_available = False
         hackrf_available = False
+        soapy_devices = []
+
+    soapy_device = None
+    if soapy_devices and shutil.which("soapy_iq_stream"):
+        soapy_device = next((d for d in soapy_devices if d.index == sdr_device), soapy_devices[0])
 
     # Pick the best available SDR + sweep tool combo
     if rtlsdr_available and rtl_power_path:
@@ -957,6 +965,10 @@ def _scan_rf_signals(
         sdr_type = "hackrf"
         sweep_tool_path = hackrf_sweep_path
         logger.info(f"Using HackRF with hackrf_sweep at: {hackrf_sweep_path}")
+    elif soapy_device is not None:
+        sdr_type = "soapy"
+        sweep_tool_path = shutil.which("soapy_iq_stream")
+        logger.info(f"Using {soapy_device.name} with soapy_iq_stream")
     elif rtl_power_path:
         # Tool exists but no device detected — try anyway (detection may have failed)
         sdr_type = "rtlsdr"
@@ -968,12 +980,12 @@ def _scan_rf_signals(
         logger.info("No SDR detected but hackrf_sweep found, attempting HackRF scan")
 
     if not sweep_tool_path:
-        logger.warning("No supported sweep tool found (rtl_power or hackrf_sweep)")
+        logger.warning("No supported sweep tool found (rtl_power, hackrf_sweep or soapy_iq_stream)")
         _emit_event(
             "rf_status",
             {
                 "status": "error",
-                "message": "No SDR sweep tool installed. Install rtl-sdr (rtl_power) or HackRF (hackrf_sweep) for RF scanning.",
+                "message": "No SDR sweep tool for the connected receiver. RF scanning needs rtl_power (RTL-SDR), hackrf_sweep (HackRF) or soapy_iq_stream (other SoapySDR receivers).",
             },
         )
         return signals
@@ -1006,6 +1018,29 @@ def _scan_rf_signals(
             (1200000000, 1300000000, 100000, "1.2 GHz Video"),  # Video TX
             (2400000000, 2500000000, 500000, "2.4 GHz ISM"),  # WiFi/BT/Video
         ]
+
+    def add_signals(hz_low: int, hz_step: float, db_values: list[float], band_name: str) -> None:
+        """Record the bins of one sweep row that stand out from its noise floor."""
+        noise_floor = sum(db_values) / len(db_values) if db_values else -100
+        threshold = noise_floor + 6  # Signal must be 6dB above noise
+
+        for idx, db in enumerate(db_values):
+            if db > threshold and db > -90:  # Detect signals above -90dBm
+                freq_hz = hz_low + (idx * hz_step)
+                signals.append(
+                    {
+                        "frequency": freq_hz / 1000000,
+                        "frequency_hz": freq_hz,
+                        "power": db,
+                        "band": band_name,
+                        "noise_floor": noise_floor,
+                        "signal_strength": db - noise_floor,
+                    }
+                )
+
+    if sdr_type == "soapy":
+        _scan_rf_signals_soapy(soapy_device, scan_bands, stop_check, add_signals)
+        return _dedupe_rf_signals(signals)
 
     # Create temp file for output
     with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False) as tmp:
@@ -1098,26 +1133,7 @@ def _scan_rf_signals(
                                     int(parts[3].strip())
                                     hz_step = float(parts[4].strip())
                                     db_values = [float(x) for x in parts[6:] if x.strip()]
-
-                                    # Find peaks above noise floor
-                                    noise_floor = sum(db_values) / len(db_values) if db_values else -100
-                                    threshold = noise_floor + 6  # Signal must be 6dB above noise
-
-                                    for idx, db in enumerate(db_values):
-                                        if db > threshold and db > -90:  # Detect signals above -90dBm
-                                            freq_hz = hz_low + (idx * hz_step)
-                                            freq_mhz = freq_hz / 1000000
-
-                                            signals.append(
-                                                {
-                                                    "frequency": freq_mhz,
-                                                    "frequency_hz": freq_hz,
-                                                    "power": db,
-                                                    "band": band_name,
-                                                    "noise_floor": noise_floor,
-                                                    "signal_strength": db - noise_floor,
-                                                }
-                                            )
+                                    add_signals(hz_low, hz_step, db_values, band_name)
                                 except (ValueError, IndexError):
                                     continue
 
@@ -1134,7 +1150,11 @@ def _scan_rf_signals(
         with contextlib.suppress(OSError):
             os.unlink(tmp_path)
 
-    # Deduplicate nearby frequencies (within 100kHz)
+    return _dedupe_rf_signals(signals)
+
+
+def _dedupe_rf_signals(signals: list[dict]) -> list[dict]:
+    """Keep the strongest of any signals within 100 kHz of each other."""
     if signals:
         signals.sort(key=lambda x: x["frequency"])
         deduped = [signals[0]]
@@ -1147,6 +1167,71 @@ def _scan_rf_signals(
 
     logger.info(f"RF scan found {len(signals)} signals")
     return signals
+
+
+def _scan_rf_signals_soapy(device, scan_bands, stop_check, add_signals) -> None:
+    """Sweep the bands on a SoapySDR receiver, which no sweep tool can drive.
+
+    The receiver is opened once and retuned from step to step. It is claimed
+    in the device registry for the sweep, so it is refused, with the reason,
+    while the waterfall or a decoder is using it.
+    """
+    import app as app_module
+    from utils import iq_stream
+    from utils.sdr import SDRFactory
+    from utils.soapy_sweep import SoapySweeper, SweepError, pick_sample_rate
+
+    sdr_type_name = device.sdr_type.value
+    claim_error = app_module.claim_sdr_device(device.index, "tscm", sdr_type_name)
+    if claim_error:
+        logger.warning(f"RF scan: {claim_error}")
+        _emit_event("rf_status", {"status": "error", "message": claim_error})
+        return
+
+    try:
+        sample_rate = pick_sample_rate(device.capabilities.sample_rates)
+        low_mhz, high_mhz = device.capabilities.freq_min_mhz, device.capabilities.freq_max_mhz
+        bands = [b for b in scan_bands if b[0] / 1e6 >= low_mhz and b[1] / 1e6 <= high_mhz]
+        if not bands:
+            _emit_event(
+                "rf_status",
+                {"status": "error", "message": f"{device.name} cannot tune to any of the bands in this sweep."},
+            )
+            return
+
+        builder = SDRFactory.get_builder(device.sdr_type)
+        rx_sdr_cmd = builder.build_iq_capture_command(
+            device=device, frequency_mhz=bands[0][0] / 1e6, sample_rate=sample_rate, gain=40
+        )
+        command = iq_stream.build_retunable_iq_command(rx_sdr_cmd)
+        if command is None:
+            _emit_event(
+                "rf_status",
+                {"status": "error", "message": f"RF scanning is not available for {device.name}."},
+            )
+            return
+
+        with SoapySweeper(command, sample_rate) as sweeper:
+            for start_freq, end_freq, bin_size, band_name in bands:
+                if stop_check():
+                    break
+                logger.info(f"Scanning {band_name} ({start_freq / 1e6:.1f}-{end_freq / 1e6:.1f} MHz)")
+                try:
+                    rows = sweeper.band(start_freq, end_freq, bin_size, stop_check)
+                except SweepError as e:
+                    logger.warning(f"RF scan failed on {band_name}: {e}")
+                    _emit_event(
+                        "rf_status",
+                        {"status": "error", "message": f"{device.name} failed on {band_name}: {e}"},
+                    )
+                    break
+                for hz_low, hz_step, db_values in rows:
+                    add_signals(hz_low, hz_step, db_values, band_name)
+    except Exception as e:
+        logger.warning(f"RF scan error: {e}")
+        _emit_event("rf_status", {"status": "error", "message": f"RF scan failed: {e}"})
+    finally:
+        app_module.release_sdr_device(device.index, sdr_type_name)
 
 
 def _run_sweep(
