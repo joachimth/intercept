@@ -490,6 +490,9 @@ def init_waterfall_websocket(app: Flask):
     @sock.route("/ws/waterfall")
     def waterfall_stream(ws):
         """WebSocket endpoint for real-time waterfall streaming."""
+        from utils.ws_socket import serialize_writes
+
+        serialize_writes(ws)
         logger.info("WebSocket waterfall client connected")
 
         # Import app module for device claiming

@@ -183,6 +183,9 @@ def init_audio_websocket(app: Flask):
     @sock.route("/ws/audio")
     def audio_stream(ws):
         """WebSocket endpoint for audio streaming."""
+        from utils.ws_socket import serialize_writes
+
+        serialize_writes(ws)
         logger.info("WebSocket audio client connected")
 
         proc = None

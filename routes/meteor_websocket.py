@@ -228,6 +228,9 @@ def init_meteor_websocket(app: Flask):
     @sock.route("/ws/meteor")
     def meteor_stream_ws(ws):
         """WebSocket endpoint for meteor scatter waterfall + detection."""
+        from utils.ws_socket import serialize_writes
+
+        serialize_writes(ws)
         global _detector
         logger.info("WebSocket meteor client connected")
 
