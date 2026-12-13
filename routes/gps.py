@@ -15,6 +15,7 @@ from utils.gps import (
     get_gps_reader,
     gpsd_devices,
     is_gpsd_running,
+    select_gps_device,
     start_gpsd,
     start_gpsd_daemon,
     stop_gps,
@@ -56,6 +57,14 @@ def _sky_callback(sky: GPSSkyData) -> None:
             pass
 
 
+def _no_receiver_message(devices: list[dict]) -> str:
+    """Why no GPS was started: nothing attached, or only other serial devices."""
+    if not devices:
+        return "No GPS device detected"
+    others = ", ".join(f"{d['path']} ({d['description']})" for d in devices)
+    return f"No GPS receiver found among the serial devices: {others}"
+
+
 @gps_bp.route("/auto-connect", methods=["POST"])
 def auto_connect_gps():
     """
@@ -89,11 +98,12 @@ def auto_connect_gps():
     # If gpsd isn't running, try to detect a device and start it
     if not is_gpsd_running(host, port):
         devices = detect_gps_devices()
-        if not devices:
-            return jsonify({"status": "unavailable", "message": "No GPS device detected"})
+        receiver = select_gps_device(devices)
+        if not receiver:
+            return jsonify({"status": "unavailable", "message": _no_receiver_message(devices), "devices": devices})
 
-        # Try to start gpsd with the first detected device
-        device_path = devices[0]["path"]
+        # Start gpsd on the device that is a GPS, not simply the first serial port
+        device_path = receiver["path"]
         success, msg = start_gpsd_daemon(device_path, host, port)
         if not success:
             return jsonify(
@@ -109,9 +119,16 @@ def auto_connect_gps():
         # before anything tells it where the GPS is. Connecting to it would
         # wait for ever, so give it the receiver we can see, or say why not.
         devices = detect_gps_devices()
-        if not devices:
-            return jsonify({"status": "unavailable", "message": "gpsd is running but no GPS receiver is attached"})
-        device_path = devices[0]["path"]
+        receiver = select_gps_device(devices)
+        if not receiver:
+            return jsonify(
+                {
+                    "status": "unavailable",
+                    "message": "gpsd is running but no GPS receiver is attached",
+                    "devices": devices,
+                }
+            )
+        device_path = receiver["path"]
         added, msg = add_device_to_gpsd(device_path, host, port)
         print(f"[GPS] gpsd had no receiver; {msg}", flush=True)
         if not added:

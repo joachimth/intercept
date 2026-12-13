@@ -61,7 +61,10 @@ def no_reader():
 def test_the_detected_receiver_is_handed_to_gpsd(client, no_reader):
     with (
         patch("routes.gps.gpsd_devices", return_value=[]),
-        patch("routes.gps.detect_gps_devices", return_value=[{"path": "/dev/ttyACM0"}]),
+        patch(
+            "routes.gps.detect_gps_devices",
+            return_value=[{"path": "/dev/ttyACM0", "description": "u-blox 7", "is_gps": True}],
+        ),
         patch("routes.gps.add_device_to_gpsd", return_value=(True, "added")) as add,
         patch("routes.gps.start_gpsd", return_value=True),
     ):
@@ -73,7 +76,10 @@ def test_the_detected_receiver_is_handed_to_gpsd(client, no_reader):
 def test_when_it_cannot_be_handed_over_the_fix_is_named(client, no_reader):
     with (
         patch("routes.gps.gpsd_devices", return_value=[]),
-        patch("routes.gps.detect_gps_devices", return_value=[{"path": "/dev/ttyACM0"}]),
+        patch(
+            "routes.gps.detect_gps_devices",
+            return_value=[{"path": "/dev/ttyACM0", "description": "u-blox 7", "is_gps": True}],
+        ),
         patch("routes.gps.add_device_to_gpsd", return_value=(False, "gpsdctl add /dev/ttyACM0 failed (needs root)")),
         patch("routes.gps.start_gpsd") as start,
     ):
