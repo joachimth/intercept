@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t stop_requested = 0;
@@ -37,6 +38,13 @@ static void on_signal(int signum)
 {
     (void)signum;
     stop_requested = 1;
+}
+
+static double now_seconds(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
 static void usage(const char *prog)
@@ -236,7 +244,7 @@ int main(int argc, char **argv)
 
     fprintf(stderr, "streaming %.0f Hz at %.0f samples/s\n", frequency, sample_rate);
     rc = 0;
-    int silent_reads = 0;
+    double last_data = now_seconds();
     int read_errors = 0;
 
     while (!stop_requested) {
@@ -248,12 +256,15 @@ int main(int argc, char **argv)
         long long time_ns = 0;
         int got = SoapySDRDevice_readStream(dev, stream, buffers, block, &stream_flags, &time_ns, 100000);
         if (got == SOAPY_SDR_TIMEOUT) {
-            /* Ten seconds without a sample: the device has gone away. */
-            if (++silent_reads > 100) {
+            /* Ten seconds without a sample: the device has gone away. Measured
+             * on the clock, not by counting reads: while it starts or retunes,
+             * the SDRplay driver reports a timeout at once instead of waiting. */
+            if (now_seconds() - last_data > 10.0) {
                 fprintf(stderr, "no samples from the device, giving up\n");
                 rc = 1;
                 break;
             }
+            usleep(2000);
             continue;
         }
         if (got == SOAPY_SDR_OVERFLOW) continue;
@@ -270,7 +281,7 @@ int main(int argc, char **argv)
             continue;
         }
         if (got == 0) continue;
-        silent_reads = 0;
+        last_data = now_seconds();
         read_errors = 0;
 
         size_t count = (size_t)got * 2;
