@@ -24,6 +24,12 @@ except ImportError:
     WEBSOCKET_AVAILABLE = False
     Sock = None
 
+from utils.iq_stream import (
+    build_retunable_iq_command,
+    is_device_busy_error,
+    wait_for_first_samples,
+)
+from utils.iq_stream import retune as retune_iq_capture
 from utils.logging import get_logger
 from utils.process import drain_in_background, register_process, safe_terminate, unregister_process
 from utils.sdr import SDRFactory, SDRType
@@ -41,6 +47,14 @@ from utils.waterfall_fft import (
 logger = get_logger("intercept.waterfall_ws")
 
 AUDIO_SAMPLE_RATE = 48000
+# A capture tool needs time to hand the device back: an SDRplay takes a little
+# over a second to close cleanly, and one that is killed mid-close leaves the
+# receiver locked for several seconds.
+IQ_STOP_TIMEOUT = 5.0
+# Attempts to open a device that reports itself busy (0.75 s apart).
+IQ_BUSY_ATTEMPTS = 9
+# Samples dropped after an in-place retune: what was already in the pipe.
+IQ_RETUNE_SKIP_SECONDS = 0.1
 _shared_state_lock = threading.Lock()
 _shared_audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=20)
 _shared_state: dict[str, Any] = {
@@ -358,6 +372,40 @@ def _build_dummy_device(device_index: int, sdr_type: SDRType) -> SDRDevice:
     )
 
 
+def _retune_key(payload: dict[str, Any]) -> tuple | None:
+    """What a running capture must share with a start request to be retuned in place.
+
+    Everything except the centre frequency: device, sample rate, gain and
+    bias tee are fixed when the capture opens. None means the request is not
+    valid, and it is left to the normal start path to report why.
+    """
+    try:
+        data = apply_device_defaults(dict(payload))
+        if _parse_center_freq_mhz(data) <= 0:
+            return None
+        span_mhz = _parse_span_mhz(data)
+        if span_mhz <= 0:
+            return None
+        sdr_type_str = str(data.get("sdr_type", "rtlsdr"))
+        sdr_type = _resolve_sdr_type(sdr_type_str)
+        caps = SDRFactory.get_builder(sdr_type).get_capabilities()
+        gain_raw = data.get("gain")
+        gain = None if gain_raw is None or str(gain_raw).lower() == "auto" else float(gain_raw)
+        ppm = data.get("ppm")
+        if ppm is not None:
+            ppm = validate_ppm(ppm)
+        return (
+            sdr_type_str,
+            int(data.get("device", 0)),
+            _pick_sample_rate(max(1000, int(span_mhz * 1e6)), caps, sdr_type),
+            gain,
+            ppm,
+            bool(data.get("bias_t", False)),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
 _TUNE_CMDS = ("tune", "set_vfo")
 
 
@@ -418,6 +466,8 @@ def init_waterfall_websocket(app: Flask):
         import app as app_module
 
         iq_process = None
+        # Set while iq_process is a capture that can be retuned without a restart
+        iq_retune_key = None
         reader_thread = None
         stop_event = threading.Event()
         claimed_device = None
@@ -493,21 +543,32 @@ def init_waterfall_websocket(app: Flask):
                     keep_monitor_enabled = bool(shared_before.get("monitor_enabled"))
                     keep_monitor_modulation = str(shared_before.get("monitor_modulation", "wfm"))
                     keep_monitor_squelch = int(shared_before.get("monitor_squelch", 0) or 0)
+                    # A running capture that only needs a new centre frequency is
+                    # retuned where it is: the device stays open and claimed.
+                    retune_key = _retune_key(data)
+                    retune_in_place = (
+                        iq_process is not None
+                        and iq_process.poll() is None
+                        and iq_retune_key is not None
+                        and retune_key == iq_retune_key
+                    )
                     # Stop any existing capture
-                    was_restarting = iq_process is not None
+                    was_restarting = iq_process is not None and not retune_in_place
                     stop_event.set()
                     if reader_thread and reader_thread.is_alive():
                         reader_thread.join(timeout=2)
-                    if iq_process:
-                        safe_terminate(iq_process)
-                        unregister_process(iq_process)
-                        iq_process = None
-                    if claimed_device is not None:
-                        app_module.release_sdr_device(claimed_device, claimed_sdr_type)
-                        claimed_device = None
-                        claimed_sdr_type = "rtlsdr"
-                    _set_shared_capture_state(running=False, generation=my_generation)
-                    my_generation = None
+                    if not retune_in_place:
+                        if iq_process:
+                            safe_terminate(iq_process, timeout=IQ_STOP_TIMEOUT)
+                            unregister_process(iq_process)
+                            iq_process = None
+                        iq_retune_key = None
+                        if claimed_device is not None:
+                            app_module.release_sdr_device(claimed_device, claimed_sdr_type)
+                            claimed_device = None
+                            claimed_sdr_type = "rtlsdr"
+                        _set_shared_capture_state(running=False, generation=my_generation)
+                        my_generation = None
                     stop_event.clear()
                     # Flush stale frames from previous capture
                     while not send_queue.empty():
@@ -592,9 +653,24 @@ def init_waterfall_websocket(app: Flask):
                     if not (start_freq <= target_vfo_mhz <= end_freq):
                         target_vfo_mhz = center_freq_mhz
 
+                    if retune_in_place and not retune_iq_capture(iq_process, center_freq_mhz):
+                        # The capture went away under us: restart it the ordinary way.
+                        safe_terminate(iq_process, timeout=IQ_STOP_TIMEOUT)
+                        unregister_process(iq_process)
+                        iq_process = None
+                        iq_retune_key = None
+                        if claimed_device is not None:
+                            app_module.release_sdr_device(claimed_device, claimed_sdr_type)
+                            claimed_device = None
+                            claimed_sdr_type = "rtlsdr"
+                        _set_shared_capture_state(running=False, generation=my_generation)
+                        my_generation = None
+                        retune_in_place = False
+                        was_restarting = True
+
                     # Claim the device (retry when restarting to allow
                     # the kernel time to release the USB handle).
-                    max_claim_attempts = 4 if was_restarting else 1
+                    max_claim_attempts = 0 if retune_in_place else (4 if was_restarting else 1)
                     claim_err = None
                     for _claim_attempt in range(max_claim_attempts):
                         claim_err = app_module.claim_sdr_device(device_index, "waterfall", sdr_type_str)
@@ -669,51 +745,73 @@ def init_waterfall_websocket(app: Flask):
                         )
                         continue
 
+                    # Prefer a capture that can be retuned in place, where the
+                    # helper is installed; rx_sdr stays as the fallback.
+                    retunable_cmd = build_retunable_iq_command(iq_cmd) if to_complex is cu8_to_complex else None
+                    use_retunable = retunable_cmd is not None
+
                     # Spawn I/Q capture process (retry to handle USB release lag)
                     max_attempts = 3 if was_restarting else 1
+                    attempt = 0
                     try:
-                        for attempt in range(max_attempts):
+                        while not retune_in_place:
                             logger.info(
                                 f"Starting I/Q capture: {center_freq_mhz:.6f} MHz, "
                                 f"span={effective_span_mhz:.1f} MHz, "
-                                f"sr={sample_rate}, fft={fft_size}"
+                                f"sr={sample_rate}, fft={fft_size}" + (" (retunable)" if use_retunable else "")
                             )
                             iq_process = subprocess.Popen(
-                                iq_cmd,
+                                retunable_cmd if use_retunable else iq_cmd,
+                                stdin=subprocess.PIPE if use_retunable else None,
                                 stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE,
                                 bufsize=0,
                             )
                             register_process(iq_process)
 
-                            # Brief check that process started
-                            time.sleep(0.3)
-                            if iq_process.poll() is not None:
-                                stderr_out = ""
+                            # Started once it produces samples; a slow device is
+                            # given a few seconds rather than a fixed 0.3 s.
+                            if wait_for_first_samples(iq_process):
                                 if iq_process.stderr:
-                                    with suppress(Exception):
-                                        stderr_out = iq_process.stderr.read().decode("utf-8", errors="replace").strip()
-                                unregister_process(iq_process)
-                                iq_process = None
-                                if attempt < max_attempts - 1:
-                                    logger.info(
-                                        f"I/Q process exited immediately, "
-                                        f"retrying ({attempt + 1}/{max_attempts})..."
-                                        + (f" stderr: {stderr_out}" if stderr_out else "")
-                                    )
-                                    time.sleep(0.5)
-                                    continue
-                                detail = f": {stderr_out}" if stderr_out else ""
-                                raise RuntimeError(f"I/Q capture process exited immediately{detail}")
+                                    drain_in_background(iq_process.stderr)
+                                iq_retune_key = retune_key if use_retunable else None
+                                break  # Process started successfully
+
+                            stderr_out = ""
                             if iq_process.stderr:
-                                drain_in_background(iq_process.stderr)
-                            break  # Process started successfully
+                                with suppress(Exception):
+                                    stderr_out = iq_process.stderr.read().decode("utf-8", errors="replace").strip()
+                            unregister_process(iq_process)
+                            iq_process = None
+                            attempt += 1
+                            # A device that was just released can stay locked for
+                            # seconds, so a busy device earns more attempts.
+                            busy = is_device_busy_error(stderr_out)
+                            if attempt < (IQ_BUSY_ATTEMPTS if busy else max_attempts):
+                                logger.info(
+                                    f"I/Q process exited immediately, "
+                                    f"retrying ({attempt}/{IQ_BUSY_ATTEMPTS if busy else max_attempts})..."
+                                    + (f" stderr: {stderr_out}" if stderr_out else "")
+                                )
+                                time.sleep(0.75 if busy else 0.5)
+                                continue
+                            if use_retunable and not busy:
+                                logger.warning(
+                                    "Retunable I/Q capture failed, falling back to rx_sdr"
+                                    + (f": {stderr_out}" if stderr_out else "")
+                                )
+                                use_retunable = False
+                                attempt = 0
+                                continue
+                            detail = f": {stderr_out}" if stderr_out else ""
+                            raise RuntimeError(f"I/Q capture process exited immediately{detail}")
                     except Exception as e:
                         logger.error(f"Failed to start I/Q capture: {e}")
                         if iq_process:
-                            safe_terminate(iq_process)
+                            safe_terminate(iq_process, timeout=IQ_STOP_TIMEOUT)
                             unregister_process(iq_process)
                             iq_process = None
+                        iq_retune_key = None
                         app_module.release_sdr_device(device_index, sdr_type_str)
                         claimed_device = None
                         claimed_sdr_type = "rtlsdr"
@@ -778,6 +876,7 @@ def init_waterfall_websocket(app: Flask):
                         _db_min=None,
                         _db_max=None,
                         _to_complex=cu8_to_complex,
+                        _skip_bytes=0,
                     ):
                         """Read I/Q from subprocess, compute FFT, enqueue binary frames."""
                         required_fft_samples = _fft_size * _avg_count
@@ -788,6 +887,14 @@ def init_waterfall_websocket(app: Flask):
                         last_monitor_offset_hz = None
 
                         try:
+                            # After an in-place retune the pipe still holds samples
+                            # from the old frequency; they must not be drawn at the new one.
+                            while _skip_bytes > 0 and not stop_evt.is_set():
+                                stale = proc.stdout.read(min(_skip_bytes, 65536))
+                                if not stale:
+                                    break
+                                _skip_bytes -= len(stale)
+
                             while not stop_evt.is_set():
                                 if proc.poll() is not None:
                                     break
@@ -881,6 +988,7 @@ def init_waterfall_websocket(app: Flask):
                             db_min,
                             db_max,
                             to_complex,
+                            int(sample_rate * IQ_RETUNE_SKIP_SECONDS) * 2 if retune_in_place else 0,
                         ),
                         daemon=True,
                     )
@@ -957,9 +1065,10 @@ def init_waterfall_websocket(app: Flask):
                         reader_thread.join(timeout=2)
                         reader_thread = None
                     if iq_process:
-                        safe_terminate(iq_process)
+                        safe_terminate(iq_process, timeout=IQ_STOP_TIMEOUT)
                         unregister_process(iq_process)
                         iq_process = None
+                    iq_retune_key = None
                     if claimed_device is not None:
                         app_module.release_sdr_device(claimed_device, claimed_sdr_type)
                         claimed_device = None
@@ -978,7 +1087,7 @@ def init_waterfall_websocket(app: Flask):
             if reader_thread and reader_thread.is_alive():
                 reader_thread.join(timeout=2)
             if iq_process:
-                safe_terminate(iq_process)
+                safe_terminate(iq_process, timeout=IQ_STOP_TIMEOUT)
                 unregister_process(iq_process)
             if claimed_device is not None:
                 app_module.release_sdr_device(claimed_device, claimed_sdr_type)

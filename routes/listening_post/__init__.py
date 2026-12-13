@@ -29,6 +29,7 @@ from utils.constants import (
     SSE_QUEUE_TIMEOUT,
 )
 from utils.event_pipeline import process_event
+from utils.iq_stream import is_device_busy_error
 from utils.logging import get_logger
 from utils.sdr import SDRFactory, SDRType
 from utils.sse import sse_stream_fanout
@@ -332,7 +333,9 @@ def _start_audio_stream(
 
         new_rtl_proc = None
         new_audio_proc = None
-        max_attempts = 3
+        # A receiver that was just released can stay locked for several
+        # seconds (about six on an SDRplay whose last user was killed).
+        max_attempts = 8
         for attempt in range(max_attempts):
             new_rtl_proc = None
             new_audio_proc = None
@@ -379,7 +382,7 @@ def _start_audio_stream(
                 except Exception:
                     pass
 
-                if "usb_claim_interface" in rtl_stderr and attempt < max_attempts - 1:
+                if is_device_busy_error(rtl_stderr) and attempt < max_attempts - 1:
                     logger.warning(f"USB device busy (attempt {attempt + 1}/{max_attempts}), waiting for release...")
                     if new_audio_proc:
                         try:
