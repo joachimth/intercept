@@ -8,6 +8,7 @@
    reachability. Order: shared foundation CSS, then dashboard-shell.css, then
    the mode/layout CSS so per-dashboard rules win the cascade. #}
 <script src="{{ url_for('static', filename='js/core/visible-interval.js') }}"></script>
+<script>window.INTERCEPT_TIME_DEFAULTS = {{ time_defaults | default({}) | tojson }};</script>
 <script src="{{ url_for('static', filename='js/core/utils.js') }}"></script>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">

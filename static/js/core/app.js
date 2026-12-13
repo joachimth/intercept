@@ -91,7 +91,7 @@ function initTimeSettings() {
     const tzSelect = document.getElementById('globalTimezoneSelect');
     const fmtSelect = document.getElementById('globalTimeFormatSelect');
     if (typeof InterceptTime !== 'undefined') {
-        if (tzSelect) tzSelect.value = InterceptTime.getTimezone();
+        InterceptTime.syncTimezoneSelect(tzSelect);
         if (fmtSelect) fmtSelect.value = InterceptTime.getHour12() ? '12' : '24';
     }
 }

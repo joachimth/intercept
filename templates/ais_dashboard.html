@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en" class="{% if offline_settings.tile_provider in ['cartodb_dark', 'cartodb_dark_cyan'] %}map-cyber-enabled{% endif %}">
 <head>
+    <script>window.INTERCEPT_TIME_DEFAULTS = {{ time_defaults | default({}) | tojson }};</script>
     <script src="{{ url_for('static', filename='js/core/utils.js') }}"></script>
     <script src="{{ url_for('static', filename='js/components/track-icons.js') }}"></script>
     <script src="{{ url_for('static', filename='js/core/visible-interval.js') }}"></script>

@@ -36,6 +36,7 @@
         window.INTERCEPT_DEFAULT_LAT = {{ default_latitude | tojson }};
         window.INTERCEPT_DEFAULT_LON = {{ default_longitude | tojson }};
     </script>
+    <script>window.INTERCEPT_TIME_DEFAULTS = {{ time_defaults | default({}) | tojson }};</script>
     <script src="{{ url_for('static', filename='js/core/utils.js') }}"></script>
     <script src="{{ url_for('static', filename='js/components/track-icons.js') }}"></script>
     <!-- Toasts only: the global error handlers stay on the main page -->
@@ -5874,7 +5875,7 @@ ACARS: ${r.statistics.acarsMessages} messages`;
         if (typeof InterceptTime === 'undefined') return;
         var tzSel = document.getElementById('globalTimezoneSelect');
         var fmtSel = document.getElementById('globalTimeFormatSelect');
-        if (tzSel) tzSel.value = InterceptTime.getTimezone();
+        InterceptTime.syncTimezoneSelect(tzSel);
         if (fmtSel) fmtSel.value = InterceptTime.getHour12() ? '12' : '24';
     })();
     </script>

@@ -3463,6 +3463,7 @@
     </div>
 
     <!-- Intercept JS Modules -->
+    <script>window.INTERCEPT_TIME_DEFAULTS = {{ time_defaults | default({}) | tojson }};</script>
     <script src="{{ url_for('static', filename='js/core/utils.js') }}"></script>
     <script src="{{ url_for('static', filename='js/core/audio.js') }}"></script>
     <script src="{{ url_for('static', filename='js/core/agents.js') }}"></script>
