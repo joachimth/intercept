@@ -55,6 +55,8 @@ IQ_STOP_TIMEOUT = 5.0
 IQ_BUSY_ATTEMPTS = 9
 # Samples dropped after an in-place retune: what was already in the pipe.
 IQ_RETUNE_SKIP_SECONDS = 0.1
+# No samples for this long while the capture runs: restart it from scratch.
+IQ_STALL_SECONDS = 4.0
 _shared_state_lock = threading.Lock()
 _shared_audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=20)
 _shared_state: dict[str, Any] = {
@@ -502,6 +504,10 @@ def init_waterfall_websocket(app: Flask):
         # Set while iq_process is a capture that can be retuned without a restart
         iq_retune_key = None
         iq_bytes_read = [0]
+        # Monotonic time the reader last got samples; watched by the main loop
+        iq_last_data = [time.monotonic()]
+        last_start_payload = None
+        stall_restarts = 0
         reader_thread = None
         stop_event = threading.Event()
         claimed_device = None
@@ -528,6 +534,31 @@ def init_waterfall_websocket(app: Flask):
                     except Exception:
                         stop_event.set()
                         break
+
+                # A capture that runs but delivers nothing (seen on a real SDRplay
+                # after an in-place retune) is restarted the ordinary way.
+                if (
+                    not pending
+                    and iq_process is not None
+                    and iq_process.poll() is None
+                    and last_start_payload is not None
+                    and not stop_event.is_set()
+                    and time.monotonic() - iq_last_data[0] > IQ_STALL_SECONDS
+                ):
+                    stalled_for = time.monotonic() - iq_last_data[0]
+                    iq_last_data[0] = time.monotonic()
+                    if stall_restarts < 3:
+                        stall_restarts += 1
+                        logger.warning(
+                            f"No I/Q samples for {stalled_for:.1f} s (reader alive: "
+                            f"{bool(reader_thread and reader_thread.is_alive())}, bytes read: {iq_bytes_read[0]}); "
+                            f"restarting the capture ({stall_restarts}/3)"
+                        )
+                        iq_retune_key = None
+                        pending.append(dict(last_start_payload))
+                    else:
+                        logger.error(f"No I/Q samples for {stalled_for:.1f} s and three restarts did not help")
+                        last_start_payload = None
 
                 if pending:
                     # Clicks that arrived during the last restart are folded in too
@@ -573,6 +604,7 @@ def init_waterfall_websocket(app: Flask):
                     cmd = data.get("cmd")
 
                 if cmd == "start":
+                    last_start_payload = dict(data)
                     shared_before = get_shared_capture_status()
                     keep_monitor_enabled = bool(shared_before.get("monitor_enabled"))
                     keep_monitor_modulation = str(shared_before.get("monitor_modulation", "wfm"))
@@ -935,6 +967,7 @@ def init_waterfall_websocket(app: Flask):
                         _to_complex=cu8_to_complex,
                         _skip_bytes=0,
                         _consumed=None,
+                        _last_data=None,
                     ):
                         """Read I/Q from subprocess, compute FFT, enqueue binary frames."""
                         required_fft_samples = _fft_size * _avg_count
@@ -946,6 +979,10 @@ def init_waterfall_websocket(app: Flask):
 
                         if _consumed is None:
                             _consumed = [0]
+                        if _last_data is None:
+                            _last_data = [0.0]
+                        _last_data[0] = time.monotonic()
+                        frames_out = 0
                         try:
                             # The reader before this one may have stopped in the
                             # middle of a sample. I and Q alternate byte by byte,
@@ -978,6 +1015,7 @@ def init_waterfall_websocket(app: Flask):
                                     raw += chunk
                                     remaining -= len(chunk)
                                     _consumed[0] += len(chunk)
+                                    _last_data[0] = time.monotonic()
 
                                 if len(raw) < _fft_size * 2:
                                     if not stop_evt.is_set():
@@ -1010,6 +1048,9 @@ def init_waterfall_websocket(app: Flask):
                                 # Drop frame if main loop cannot keep up.
                                 with suppress(queue.Full):
                                     _send_q.put_nowait(frame)
+                                frames_out += 1
+                                if frames_out == 1:
+                                    logger.info(f"Waterfall frames flowing at {_center_mhz:.6f} MHz")
 
                                 monitor_cfg = _snapshot_monitor_config()
                                 if monitor_cfg:
@@ -1042,7 +1083,7 @@ def init_waterfall_websocket(app: Flask):
                                     stop_evt.wait(sleep_time)
 
                         except Exception as e:
-                            logger.debug(f"FFT reader stopped: {e}")
+                            logger.exception(f"Waterfall reader stopped on an error: {e}")
 
                     reader_thread = threading.Thread(
                         target=fft_reader,
@@ -1062,9 +1103,11 @@ def init_waterfall_websocket(app: Flask):
                             to_complex,
                             int(sample_rate * IQ_RETUNE_SKIP_SECONDS) * 2 if retune_in_place else 0,
                             iq_bytes_read,
+                            iq_last_data,
                         ),
                         daemon=True,
                     )
+                    iq_last_data[0] = time.monotonic()
                     reader_thread.start()
 
                 elif cmd in ("tune", "set_vfo"):

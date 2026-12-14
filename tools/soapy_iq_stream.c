@@ -246,16 +246,33 @@ int main(int argc, char **argv)
     rc = 0;
     double last_data = now_seconds();
     int read_errors = 0;
+    /* A line every five seconds while anything is off, so that a stalled
+     * stream can be told from a slow reader in the log. */
+    double last_report = now_seconds();
+    unsigned long long written = 0, written_at_report = 0;
+    unsigned long overflows = 0, timeouts = 0, overflows_at_report = 0;
 
     while (!stop_requested) {
         if (stdin_open) stdin_open = poll_commands(dev, channel);
         if (stop_requested) break;
+
+        double now = now_seconds();
+        if (now - last_report >= 5.0) {
+            if (written == written_at_report || overflows != overflows_at_report) {
+                fprintf(stderr, "status: %llu bytes in the last %.0f s, %lu overflows and %lu timeouts in all\n",
+                        written - written_at_report, now - last_report, overflows, timeouts);
+            }
+            last_report = now;
+            written_at_report = written;
+            overflows_at_report = overflows;
+        }
 
         void *buffers[] = {samples};
         int stream_flags = 0;
         long long time_ns = 0;
         int got = SoapySDRDevice_readStream(dev, stream, buffers, block, &stream_flags, &time_ns, 100000);
         if (got == SOAPY_SDR_TIMEOUT) {
+            timeouts++;
             /* Ten seconds without a sample: the device has gone away. Measured
              * on the clock, not by counting reads: while it starts or retunes,
              * the SDRplay driver reports a timeout at once instead of waiting. */
@@ -267,7 +284,10 @@ int main(int argc, char **argv)
             usleep(2000);
             continue;
         }
-        if (got == SOAPY_SDR_OVERFLOW) continue;
+        if (got == SOAPY_SDR_OVERFLOW) {
+            overflows++;
+            continue;
+        }
         if (got < 0) {
             /* Drivers report passing trouble (a restart after a retune, a
              * dropped buffer) as an error; only a run of them is fatal. */
@@ -289,6 +309,7 @@ int main(int argc, char **argv)
             float scaled = samples[i] * 127.5f + 127.5f;
             bytes[i] = scaled <= 0.0f ? 0 : (scaled >= 255.0f ? 255 : (uint8_t)scaled);
         }
+        written += count;
         if (write_all(bytes, count) != 0) {
             /* The reader went away, or we were told to stop. */
             if (!stop_requested) fprintf(stderr, "stopping: cannot write samples: %s\n", strerror(errno));
