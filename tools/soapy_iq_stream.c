@@ -242,6 +242,24 @@ int main(int argc, char **argv)
     int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
     if (flags == -1 || fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) == -1) stdin_open = 0;
 
+#ifdef __linux__
+#ifndef F_SETPIPE_SZ
+#define F_SETPIPE_SZ 1031
+#endif
+    /* A pipe holds 64 kB by default: 16 ms of samples at 2 MS/s. A reader that
+     * pauses longer than that stalls us, the driver's own buffer overflows and
+     * it throws away everything it holds. Ask for room for a second or so. */
+    {
+        static const int sizes[] = {8 << 20, 4 << 20, 1 << 20};
+        for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+            int got_size = fcntl(STDOUT_FILENO, F_SETPIPE_SZ, sizes[i]);
+            if (got_size > 0) {
+                fprintf(stderr, "output buffer: %d bytes\n", got_size);
+                break;
+            }
+        }
+    }
+#endif
     fprintf(stderr, "streaming %.0f Hz at %.0f samples/s\n", frequency, sample_rate);
     rc = 0;
     double last_data = now_seconds();
