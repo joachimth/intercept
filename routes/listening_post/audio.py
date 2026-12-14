@@ -58,6 +58,11 @@ def start_audio() -> Response:
     if frequency <= 0:
         return jsonify({"status": "error", "message": "frequency is required"}), 400
 
+    logger.info(
+        f"Audio start requested: {frequency} MHz {modulation}, squelch {squelch}, gain {gain}, "
+        f"device {sdr_type}:{device}, allow_shared={allow_shared}, token {request_token}"
+    )
+
     valid_sdr_types = ["rtlsdr", "hackrf", "airspy", "limesdr", "sdrplay", "usrp", "bladerf", "hydrasdr"]
     if sdr_type not in valid_sdr_types:
         return jsonify({"status": "error", "message": f"Invalid sdr_type. Use: {', '.join(valid_sdr_types)}"}), 400

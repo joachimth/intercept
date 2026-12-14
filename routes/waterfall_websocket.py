@@ -603,6 +603,11 @@ def init_waterfall_websocket(app: Flask):
                     data = pending.popleft()
                     cmd = data.get("cmd")
 
+                if cmd:
+                    # What the client asked for, so a session can be replayed.
+                    shown = {k: v for k, v in data.items() if k != "cmd" and isinstance(v, (int, float, str, bool))}
+                    logger.info(f"Waterfall command {cmd}: {json.dumps(shown, sort_keys=True)[:300]}")
+
                 if cmd == "start":
                     last_start_payload = dict(data)
                     shared_before = get_shared_capture_status()
