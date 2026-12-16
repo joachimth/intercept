@@ -951,6 +951,7 @@ def init_waterfall_websocket(app: Flask):
                                 "db_min": db_min,
                                 "db_max": db_max,
                                 "vfo_freq_mhz": target_vfo_mhz,
+                                "monitor_enabled": bool(keep_monitor_enabled),
                             }
                         )
                     )
