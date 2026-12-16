@@ -60,6 +60,17 @@ const Waterfall = (function () {
     let _audioConnectNonce = 0;
     let _audioAnalyser = null;
     let _audioContext = null;
+    // Low-latency monitor playback: the WAV stream is read with fetch() and
+    // scheduled on the AudioContext directly. An <audio> element buffers
+    // roughly 220 kB before it plays a live WAV stream - over two seconds at
+    // 48 kHz mono - and stays that far behind for as long as it plays.
+    let _pcm = null;
+    let _pcmGain = null;
+    const _pcmStats = { engine: 'none', starts: 0, lastStartMs: null, scheduledSec: 0, underruns: 0, dropped: 0 };
+    const PCM_LEAD_SEC = 0.12;
+    const PCM_LEAD_MAX_SEC = 0.5;
+    let _pcmLead = PCM_LEAD_SEC;
+    const PCM_MAX_AHEAD_SEC = 0.6;
     let _audioSourceNode = null;
     let _smeterRaf = null;
     let _audioUnlockRequired = false;
@@ -811,27 +822,214 @@ const Waterfall = (function () {
         _setSmeter(0, 'S0');
     }
 
-    function _startSmeter(player) {
-        if (!player) return;
+    function _ensureAudioGraph() {
+        if (!_audioContext) {
+            _audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (!_audioAnalyser) {
+            _audioAnalyser = _audioContext.createAnalyser();
+            _audioAnalyser.fftSize = 2048;
+            _audioAnalyser.smoothingTimeConstant = 0.7;
+            _audioAnalyser.connect(_audioContext.destination);
+        }
+        if (!_pcmGain) {
+            _pcmGain = _audioContext.createGain();
+            _pcmGain.connect(_audioAnalyser);
+        }
+    }
+
+    function _pcmSupported() {
+        if (!(window.AudioContext || window.webkitAudioContext)) return false;
+        if (typeof fetch !== 'function' || typeof ReadableStream === 'undefined') return false;
         try {
-            if (!_audioContext) {
-                _audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            // Escape hatch: localStorage.wfAudioEngine = 'element'
+            if (window.localStorage && window.localStorage.getItem('wfAudioEngine') === 'element') return false;
+        } catch (_) {
+            // Storage unavailable: use the default.
+        }
+        return true;
+    }
+
+    function _applyPcmVolume() {
+        if (!_pcmGain) return;
+        const vol = parseInt(document.getElementById('wfMonitorVolume')?.value, 10);
+        _pcmGain.gain.value = _monitorMuted ? 0 : (Number.isFinite(vol) ? vol : 82) / 100;
+    }
+
+    function _stopPcm() {
+        const state = _pcm;
+        if (!state) return;
+        _pcm = null;
+        try {
+            state.abort.abort();
+        } catch (_) {
+            // Already finished.
+        }
+        state.sources.forEach((src) => {
+            try {
+                src.stop();
+            } catch (_) {
+                // Not started yet or already ended.
             }
+        });
+        state.sources.clear();
+    }
+
+    function _schedulePcm(state, floats, rate) {
+        const ctx = _audioContext;
+        const now = ctx.currentTime;
+        if (state.nextTime < now + 0.01) {
+            // First block, or the stream fell behind: start a little ahead.
+            if (state.first) {
+                // A gap was audible: keep a little more in hand from now on
+                // (slow or jittery links), up to half a second.
+                _pcmStats.underruns += 1;
+                _pcmLead = Math.min(PCM_LEAD_MAX_SEC, _pcmLead + 0.06);
+            }
+            state.nextTime = now + _pcmLead;
+        } else if (state.nextTime - now > _pcmLead + PCM_MAX_AHEAD_SEC) {
+            // More queued than we want to be behind: drop rather than drift.
+            _pcmStats.dropped += 1;
+            return;
+        }
+        const buffer = ctx.createBuffer(1, floats.length, rate);
+        buffer.copyToChannel(floats, 0);
+        const src = ctx.createBufferSource();
+        src.buffer = buffer;
+        src.connect(_pcmGain);
+        src.onended = () => state.sources.delete(src);
+        src.start(state.nextTime);
+        state.sources.add(src);
+        state.nextTime += floats.length / rate;
+        _pcmStats.scheduledSec += floats.length / rate;
+        if (!state.first) {
+            state.first = true;
+            _pcmStats.starts += 1;
+            _pcmStats.lastStartMs = Math.round(performance.now() - state.t0);
+            state.onFirst(true);
+        }
+    }
+
+    async function _pumpPcm(state, reader) {
+        let pending = new Uint8Array(0);
+        let headerDone = false;
+        let rate = 48000;
+        let channels = 1;
+        try {
+            while (_pcm === state) {
+                const { done, value } = await reader.read();
+                if (done || _pcm !== state) break;
+                if (!value || !value.length) continue;
+                let buf = value;
+                if (pending.length) {
+                    buf = new Uint8Array(pending.length + value.length);
+                    buf.set(pending, 0);
+                    buf.set(value, pending.length);
+                }
+                if (!headerDone) {
+                    if (buf.length < 44) {
+                        pending = buf;
+                        continue;
+                    }
+                    const head = new DataView(buf.buffer, buf.byteOffset, 44);
+                    channels = head.getUint16(22, true) || 1;
+                    rate = head.getUint32(24, true) || 48000;
+                    buf = buf.subarray(44);
+                    headerDone = true;
+                }
+                const frameBytes = 2 * channels;
+                const frames = Math.floor(buf.length / frameBytes);
+                pending = buf.slice(frames * frameBytes);
+                if (!frames) continue;
+                const view = new DataView(buf.buffer, buf.byteOffset, frames * frameBytes);
+                const floats = new Float32Array(frames);
+                for (let i = 0; i < frames; i += 1) {
+                    floats[i] = view.getInt16(i * frameBytes, true) / 32768;
+                }
+                _schedulePcm(state, floats, rate);
+            }
+        } catch (_) {
+            // Aborted or the connection dropped; the caller reconnects.
+        } finally {
+            state.onFirst(false);
+            try {
+                reader.cancel().catch(() => {});
+            } catch (_) {
+                // Already closed.
+            }
+        }
+    }
+
+    async function _attachPcmAudio(url) {
+        _ensureAudioGraph();
+        const ctx = _audioContext;
+        if (ctx.state !== 'running') {
+            await Promise.race([ctx.resume().catch(() => {}), _wait(400)]);
+        }
+        if (ctx.state !== 'running') {
+            return { ok: false, reason: 'autoplay_blocked' };
+        }
+        _stopPcm();
+        const state = {
+            abort: new AbortController(),
+            sources: new Set(),
+            nextTime: 0,
+            first: false,
+            t0: performance.now(),
+            onFirst: () => {},
+        };
+        const firstAudio = new Promise((resolve) => {
+            state.onFirst = resolve;
+        });
+        _pcm = state;
+        _applyPcmVolume();
+        let response;
+        try {
+            response = await fetch(url, { signal: state.abort.signal, cache: 'no-store', credentials: 'same-origin' });
+        } catch (_) {
+            if (_pcm === state) _pcm = null;
+            return { ok: false, reason: 'stream_timeout' };
+        }
+        if (!response.ok || response.status === 204 || !response.body) {
+            if (_pcm === state) _pcm = null;
+            return { ok: false, reason: 'stream_timeout' };
+        }
+        _pumpPcm(state, response.body.getReader());
+        const ok = await Promise.race([firstAudio, _wait(3500).then(() => false)]);
+        if (!ok) {
+            if (_pcm === state) _stopPcm();
+            return { ok: false, reason: 'stream_timeout' };
+        }
+        _pcmStats.engine = 'pcm';
+        return { ok: true, player: null, pcm: true };
+    }
+
+    function audioStats() {
+        if (_pcm && _audioContext) {
+            const ahead = Math.max(0, _pcm.nextTime - _audioContext.currentTime);
+            return { ..._pcmStats, playedSec: Math.max(0, _pcmStats.scheduledSec - ahead), bufferedSec: ahead };
+        }
+        const player = document.getElementById('wfAudioPlayer');
+        const usingElement = !!(player && player.currentSrc);
+        return {
+            ..._pcmStats,
+            engine: usingElement ? 'element' : _pcmStats.engine,
+            playedSec: usingElement ? player.currentTime : _pcmStats.scheduledSec,
+            bufferedSec: 0,
+        };
+    }
+
+    function _startSmeter(player) {
+        try {
+            _ensureAudioGraph();
 
             if (_audioContext.state === 'suspended') {
                 _audioContext.resume().catch(() => {});
             }
 
-            if (!_audioSourceNode) {
+            if (player && !_audioSourceNode) {
                 _audioSourceNode = _audioContext.createMediaElementSource(player);
-            }
-
-            if (!_audioAnalyser) {
-                _audioAnalyser = _audioContext.createAnalyser();
-                _audioAnalyser.fftSize = 2048;
-                _audioAnalyser.smoothingTimeConstant = 0.7;
                 _audioSourceNode.connect(_audioAnalyser);
-                _audioAnalyser.connect(_audioContext.destination);
             }
         } catch (_) {
             return;
@@ -1689,6 +1887,9 @@ const Waterfall = (function () {
         if (_startingMonitor) {
             _audioConnectNonce += 1;
             _pendingMonitorRetune = true;
+            // Do not let the superseded connection wait for audio it will
+            // never play: that would hold up the retune that replaces it.
+            _stopPcm();
         }
 
         const runRetune = () => {
@@ -2033,6 +2234,7 @@ const Waterfall = (function () {
                 if (volValue) volValue.textContent = String(v);
                 const player = document.getElementById('wfAudioPlayer');
                 if (player) player.volume = v / 100;
+                _applyPcmVolume();
             });
         }
 
@@ -2475,6 +2677,7 @@ const Waterfall = (function () {
     }
 
     async function _pauseMonitorAudioElement() {
+        _stopPcm();
         const player = document.getElementById('wfAudioPlayer');
         if (!player) return;
         try {
@@ -2498,6 +2701,33 @@ const Waterfall = (function () {
         const vol = parseInt(document.getElementById('wfMonitorVolume')?.value, 10) || 82;
         player.volume = vol / 100;
 
+        const tokenQuery = (streamToken !== null && streamToken !== undefined && String(streamToken).length > 0)
+            ? `&request_token=${encodeURIComponent(String(streamToken))}`
+            : '';
+
+        if (_pcmSupported()) {
+            await _pauseMonitorAudioElement();
+            const pcm = await _attachPcmAudio(`/receiver/audio/stream?fresh=1&t=${Date.now()}-pcm${tokenQuery}`);
+            if (nonce !== _audioConnectNonce) {
+                return { ok: false, reason: 'stale' };
+            }
+            if (pcm.ok) {
+                _audioUnlockRequired = false;
+                _setUnlockVisible(false);
+                return pcm;
+            }
+            if (pcm.reason === 'autoplay_blocked') {
+                _audioUnlockRequired = true;
+                _setUnlockVisible(true);
+                return {
+                    ok: false,
+                    reason: 'autoplay_blocked',
+                    message: 'Browser blocked audio playback. Click Unlock Audio.',
+                };
+            }
+            // No audio reached us this way: fall back to the <audio> element.
+        }
+
         const maxAttempts = 4;
         for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
             if (nonce !== _audioConnectNonce) {
@@ -2505,9 +2735,6 @@ const Waterfall = (function () {
             }
 
             await _pauseMonitorAudioElement();
-            const tokenQuery = (streamToken !== null && streamToken !== undefined && String(streamToken).length > 0)
-                ? `&request_token=${encodeURIComponent(String(streamToken))}`
-                : '';
             player.src = `/receiver/audio/stream?fresh=1&t=${Date.now()}-${attempt}${tokenQuery}`;
             player.load();
 
@@ -2946,6 +3173,7 @@ const Waterfall = (function () {
         _monitorMuted = !_monitorMuted;
         const player = document.getElementById('wfAudioPlayer');
         if (player) player.muted = _monitorMuted;
+        _applyPcmVolume();
         _syncMonitorButtons();
     }
 
@@ -2960,6 +3188,14 @@ const Waterfall = (function () {
             }
         } catch (_) {
             // Ignore context resume errors.
+        }
+
+        if (_pcmSupported() && _audioContext && _audioContext.state === 'running') {
+            // The context is unlocked now: reconnect the stream through it.
+            _audioUnlockRequired = false;
+            _setUnlockVisible(false);
+            _queueMonitorRetune(10);
+            return;
         }
 
         try {
@@ -3379,6 +3615,7 @@ const Waterfall = (function () {
         start,
         stop,
         stepFreq,
+        audioStats,
         zoomIn,
         zoomOut,
         zoomBy,
