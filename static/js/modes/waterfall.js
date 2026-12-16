@@ -66,10 +66,14 @@ const Waterfall = (function () {
     // 48 kHz mono - and stays that far behind for as long as it plays.
     let _pcm = null;
     let _pcmGain = null;
-    const _pcmStats = { engine: 'none', starts: 0, lastStartMs: null, scheduledSec: 0, underruns: 0, dropped: 0 };
-    const PCM_LEAD_SEC = 0.12;
+    const _pcmStats = {
+        engine: 'none', starts: 0, lastStartMs: null, scheduledSec: 0, underruns: 0, dropped: 0,
+        retunes: 0, lastRetuneMs: null,
+    };
+    const PCM_LEAD_SEC = 0.08;
     const PCM_LEAD_MAX_SEC = 0.5;
     let _pcmLead = PCM_LEAD_SEC;
+    let _lastRetuneSentAt = 0;
     const PCM_MAX_AHEAD_SEC = 0.6;
     let _audioSourceNode = null;
     let _smeterRaf = null;
@@ -860,6 +864,7 @@ const Waterfall = (function () {
         const state = _pcm;
         if (!state) return;
         _pcm = null;
+        clearTimeout(state.gateTimer);
         try {
             state.abort.abort();
         } catch (_) {
@@ -878,9 +883,16 @@ const Waterfall = (function () {
     function _schedulePcm(state, floats, rate) {
         const ctx = _audioContext;
         const now = ctx.currentTime;
+        if (state.gate) {
+            // A retune is on its way to the radio: this is still the old
+            // frequency, and the listener has already moved on.
+            return;
+        }
         if (state.nextTime < now + 0.01) {
             // First block, or the stream fell behind: start a little ahead.
-            if (state.first) {
+            if (state.flushed) {
+                state.flushed = false;
+            } else if (state.first) {
                 // A gap was audible: keep a little more in hand from now on
                 // (slow or jittery links), up to half a second.
                 _pcmStats.underruns += 1;
@@ -900,6 +912,13 @@ const Waterfall = (function () {
         src.onended = () => state.sources.delete(src);
         src.start(state.nextTime);
         state.sources.add(src);
+        if (state.awaitRetune) {
+            state.awaitRetune = false;
+            _pcmStats.retunes += 1;
+            _pcmStats.lastRetuneMs = Math.round(
+                (performance.now() - state.retuneT0) + Math.max(0, state.nextTime - now) * 1000
+            );
+        }
         state.nextTime += floats.length / rate;
         _pcmStats.scheduledSec += floats.length / rate;
         if (!state.first) {
@@ -908,6 +927,44 @@ const Waterfall = (function () {
             _pcmStats.lastStartMs = Math.round(performance.now() - state.t0);
             state.onFirst(true);
         }
+    }
+
+    // Retune without reconnecting. The shared monitor keeps demodulating on
+    // the same stream when the capture is retuned, so all the page has to do
+    // is cut what is queued the moment the listener asks for a new frequency
+    // and play what arrives once the server has confirmed the change.
+    function _pcmLive() {
+        return !!(_pcm && _pcm.first && _audioContext && _audioContext.state === 'running');
+    }
+
+    function _pcmBeginRetune() {
+        const state = _pcm;
+        if (!_pcmLive()) return false;
+        const ahead = Math.max(0, state.nextTime - _audioContext.currentTime);
+        _pcmStats.scheduledSec = Math.max(0, _pcmStats.scheduledSec - ahead);
+        state.sources.forEach((src) => {
+            try {
+                src.stop();
+            } catch (_) {
+                // Already ended.
+            }
+        });
+        state.sources.clear();
+        state.nextTime = 0;
+        state.flushed = true;
+        if (!state.gate) state.retuneT0 = performance.now();
+        state.gate = true;
+        clearTimeout(state.gateTimer);
+        // Never stay silent because a confirmation went missing.
+        state.gateTimer = setTimeout(() => _pcmEndRetune(state), 1200);
+        return true;
+    }
+
+    function _pcmEndRetune(state = _pcm) {
+        if (!state || !state.gate) return;
+        clearTimeout(state.gateTimer);
+        state.gate = false;
+        state.awaitRetune = true;
     }
 
     async function _pumpPcm(state, reader) {
@@ -975,6 +1032,11 @@ const Waterfall = (function () {
             sources: new Set(),
             nextTime: 0,
             first: false,
+            gate: false,
+            flushed: false,
+            awaitRetune: false,
+            retuneT0: 0,
+            gateTimer: null,
             t0: performance.now(),
             onFirst: () => {},
         };
@@ -1867,15 +1929,19 @@ const Waterfall = (function () {
 
     function _queueRetune(delayMs, action = 'start') {
         clearTimeout(_retuneTimer);
+        // The first request goes out at once; only the ones that follow
+        // within the window are gathered into a single retune.
+        const since = performance.now() - _lastRetuneSentAt;
         _retuneTimer = setTimeout(() => {
             if ((_ws && _ws.readyState === WebSocket.OPEN) || _transport === 'sse') {
+                _lastRetuneSentAt = performance.now();
                 if (action === 'tune' && _transport === 'ws') {
                     _sendWsTuneCmd();
                 } else {
                     _sendStartCmd();
                 }
             }
-        }, delayMs);
+        }, since >= delayMs ? 0 : delayMs - since);
     }
 
     function _queueMonitorRetune(delayMs) {
@@ -2322,6 +2388,7 @@ const Waterfall = (function () {
 
     function _sendWsStartCmd() {
         if (!_ws || _ws.readyState !== WebSocket.OPEN) return;
+        if (_isSharedMonitorActive()) _pcmBeginRetune();
         const cfg = _waterfallRequestConfig();
         const targetVfoMhz = Number.isFinite(_pendingCaptureVfoMhz)
             ? _pendingCaptureVfoMhz
@@ -2360,8 +2427,9 @@ const Waterfall = (function () {
         }
     }
 
-    function _sendWsTuneCmd() {
+    function _sendWsTuneCmd({ flush = true } = {}) {
         if (!_ws || _ws.readyState !== WebSocket.OPEN) return;
+        if (flush && _isSharedMonitorActive()) _pcmBeginRetune();
 
         const squelch = parseInt(document.getElementById('wfMonitorSquelch')?.value, 10) || 0;
         const mode = _getMonitorMode();
@@ -2592,7 +2660,20 @@ const Waterfall = (function () {
                     }
                     _setStatus(`Streaming ${_startMhz.toFixed(4)} - ${_endMhz.toFixed(4)} MHz`);
                     _setVisualStatus('RUNNING');
-                    if (_monitoring) {
+                    if (_monitoring && _monitorSource === 'waterfall' && msg.monitor_enabled === true && _pcmLive()) {
+                        // The server kept the monitor on the retuned capture
+                        // and the audio stream is still open: nothing to
+                        // reconnect, just let the new audio through.
+                        _pendingSharedMonitorRearm = false;
+                        _pendingMonitorTuneMhz = null;
+                        _pcmEndRetune();
+                        // Mode and squelch travel with the tune command.
+                        _sendWsTuneCmd({ flush: false });
+                        const liveMode = _getMonitorMode().toUpperCase();
+                        _setMonitorState(`Monitoring ${_monitorFreqMhz.toFixed(4)} MHz ${liveMode} via shared IQ`);
+                        _setStatus(`Audio monitor active on ${_monitorFreqMhz.toFixed(4)} MHz (${liveMode})`);
+                        _setVisualStatus('MONITOR');
+                    } else if (_monitoring) {
                         _pendingSharedMonitorRearm = false;
                         // After any capture restart, always retune monitor
                         // audio to the current VFO frequency.
@@ -2610,6 +2691,7 @@ const Waterfall = (function () {
                     }
                     _updateFreqDisplay();
                     _setStatus(`Tuned ${_monitorFreqMhz.toFixed(4)} MHz`);
+                    _pcmEndRetune();
                     if (_monitoring && _monitorSource === 'waterfall') {
                         const mode = _getMonitorMode().toUpperCase();
                         _setMonitorState(`Monitoring ${_monitorFreqMhz.toFixed(4)} MHz ${mode} via shared IQ`);
