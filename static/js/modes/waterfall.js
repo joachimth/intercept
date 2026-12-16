@@ -71,6 +71,8 @@ const Waterfall = (function () {
         retunes: 0, lastRetuneMs: null,
     };
     const PCM_LEAD_SEC = 0.08;
+    const PCM_RETUNE_LEAD_SEC = 0.03;
+    const PCM_EASE_IN_RATE = 0.85;
     const PCM_LEAD_MAX_SEC = 0.5;
     let _pcmLead = PCM_LEAD_SEC;
     let _lastRetuneSentAt = 0;
@@ -890,15 +892,27 @@ const Waterfall = (function () {
         }
         if (state.nextTime < now + 0.01) {
             // First block, or the stream fell behind: start a little ahead.
+            let lead = _pcmLead;
             if (state.flushed) {
+                // First block of a new frequency: the listener is waiting
+                // for it, so it plays almost at once. If the next block is
+                // late, the ordinary margin is restored below.
                 state.flushed = false;
+                state.retunedAt = now;
+                lead = Math.min(_pcmLead, PCM_RETUNE_LEAD_SEC);
+                state.easeIn = true;
             } else if (state.first) {
-                // A gap was audible: keep a little more in hand from now on
-                // (slow or jittery links), up to half a second.
+                state.easeIn = false;
                 _pcmStats.underruns += 1;
-                _pcmLead = Math.min(PCM_LEAD_MAX_SEC, _pcmLead + 0.06);
+                // A gap was audible: keep a little more in hand from now on
+                // (slow or jittery links), up to half a second. A gap right
+                // after a retune is the price of the short start, not a
+                // sign of a slow link.
+                if (now - (state.retunedAt || 0) > 1.0) {
+                    _pcmLead = Math.min(PCM_LEAD_MAX_SEC, _pcmLead + 0.06);
+                }
             }
-            state.nextTime = now + _pcmLead;
+            state.nextTime = now + lead;
         } else if (state.nextTime - now > _pcmLead + PCM_MAX_AHEAD_SEC) {
             // More queued than we want to be behind: drop rather than drift.
             _pcmStats.dropped += 1;
@@ -910,6 +924,14 @@ const Waterfall = (function () {
         src.buffer = buffer;
         src.connect(_pcmGain);
         src.onended = () => state.sources.delete(src);
+        // After the short start the margin is rebuilt without a pause: the
+        // first blocks play a little slower until the usual lead is back.
+        let speed = 1;
+        if (state.easeIn) {
+            if (state.nextTime - now < _pcmLead) speed = PCM_EASE_IN_RATE;
+            else state.easeIn = false;
+        }
+        src.playbackRate.value = speed;
         src.start(state.nextTime);
         state.sources.add(src);
         if (state.awaitRetune) {
@@ -919,7 +941,7 @@ const Waterfall = (function () {
                 (performance.now() - state.retuneT0) + Math.max(0, state.nextTime - now) * 1000
             );
         }
-        state.nextTime += floats.length / rate;
+        state.nextTime += floats.length / rate / speed;
         _pcmStats.scheduledSec += floats.length / rate;
         if (!state.first) {
             state.first = true;
@@ -2021,12 +2043,17 @@ const Waterfall = (function () {
         const currentSpan = _endMhz - _startMhz;
         const configuredSpan = _clamp(_currentSpan(), 0.05, 30.0);
         const activeSpan = Number.isFinite(currentSpan) && currentSpan > 0 ? currentSpan : configuredSpan;
-        const edgeMargin = activeSpan * 0.08;
-        const withinCapture = clamped >= (_startMhz + edgeMargin) && clamped <= (_endMhz - edgeMargin);
         const sharedMonitor = _isSharedMonitorActive();
-        // While monitoring audio, force a capture recenter/restart for each
-        // click so monitor retunes are deterministic across the full span.
-        const needsRetune = !withinCapture || _monitoring;
+        // The monitor needs its whole channel inside the capture: wide FM
+        // takes about 0.1 MHz on each side of the tuned frequency.
+        const channelHalfMhz = sharedMonitor && _getMonitorMode() === 'wfm' ? 0.15 : 0;
+        const edgeMargin = Math.max(activeSpan * 0.08, channelHalfMhz);
+        const withinCapture = clamped >= (_startMhz + edgeMargin) && clamped <= (_endMhz - edgeMargin);
+        // A frequency the running capture already covers is only a new
+        // listening offset for the shared monitor: the receiver stays where
+        // it is, so the audio moves with the next block. Anything else, and
+        // a monitor with its own receiver, recentres the capture.
+        const needsRetune = !withinCapture || (_monitoring && !sharedMonitor);
 
         if (needsRetune) {
             _startMhz = clamped - configuredSpan / 2;

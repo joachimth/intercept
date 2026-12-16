@@ -54,7 +54,7 @@ IQ_STOP_TIMEOUT = 5.0
 # Attempts to open a device that reports itself busy (0.75 s apart).
 IQ_BUSY_ATTEMPTS = 9
 # Samples dropped after an in-place retune: what was already in the pipe.
-IQ_RETUNE_SKIP_SECONDS = 0.1
+IQ_RETUNE_SKIP_SECONDS = 0.05
 # No samples for this long while the capture runs: restart it from scratch.
 IQ_STALL_SECONDS = 4.0
 _shared_state_lock = threading.Lock()
