@@ -765,6 +765,14 @@
 }
 
 @media (max-width: 1023px) {
+    /* The page scrolls here instead of filling a fixed frame, so the
+       waterfall has no leftover height to take: give it its own. */
+    .wf-waterfall-canvas-wrap {
+        flex: none;
+        height: 46vh;
+        min-height: 220px;
+    }
+
     .wf-monitor-strip {
         grid-template-columns: repeat(2, minmax(220px, 1fr));
         grid-auto-rows: minmax(70px, auto);
