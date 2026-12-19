@@ -88,6 +88,45 @@ MAX_BANDWIDTH = {
 }
 
 
+# A client that vanished without closing (sleeping laptop, dropped route) is
+# given up after this long with unacknowledged data, instead of the kernel's
+# own ~15 minutes, during which its session would keep the receiver.
+WS_DEAD_PEER_MS = 10000
+# How long a new session waits for the one it replaces to hand the device back.
+SESSION_HANDOVER_SECONDS = 8.0
+
+_sessions_lock = threading.Lock()
+_sessions: dict[int, dict[str, Any]] = {}
+
+
+def _register_session(session: dict[str, Any]) -> None:
+    with _sessions_lock:
+        _sessions[id(session)] = session
+
+
+def _unregister_session(session: dict[str, Any]) -> None:
+    with _sessions_lock:
+        _sessions.pop(id(session), None)
+    session["done"].set()
+
+
+def stop_other_sessions(current: dict[str, Any] | None = None, timeout: float = SESSION_HANDOVER_SECONDS) -> int:
+    """End every waterfall session but ``current`` and wait for their cleanup.
+
+    One capture is shared by the whole app, so a second session can only run
+    by taking over: the newest request wins. Returns how many were ended.
+    """
+    with _sessions_lock:
+        others = [s for s in _sessions.values() if s is not current]
+    for other in others:
+        with suppress(Exception):
+            other["kick"]()
+    deadline = time.monotonic() + max(0.0, timeout)
+    for other in others:
+        other["done"].wait(max(0.0, deadline - time.monotonic()))
+    return len(others)
+
+
 def _clear_shared_audio_queue() -> None:
     while True:
         try:
@@ -496,6 +535,20 @@ def init_waterfall_websocket(app: Flask):
 
         serialize_writes(ws)
         logger.info("WebSocket waterfall client connected")
+        with suppress(Exception):
+            ws.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, WS_DEAD_PEER_MS)
+
+        evicted = threading.Event()
+
+        def _kick() -> None:
+            # Called from another session or from kill-all: leave the loop,
+            # and wake a send that is blocked on a client that stopped reading.
+            evicted.set()
+            with suppress(Exception):
+                ws.sock.shutdown(socket.SHUT_RDWR)
+
+        session: dict[str, Any] = {"kick": _kick, "done": threading.Event()}
+        _register_session(session)
 
         # Import app module for device claiming
         import app as app_module
@@ -523,6 +576,9 @@ def init_waterfall_websocket(app: Flask):
 
         try:
             while True:
+                if evicted.is_set():
+                    logger.info("Waterfall session ended: replaced by a newer one or by kill-all")
+                    break
                 # Drain send queue first (non-blocking)
                 while True:
                     try:
@@ -755,7 +811,15 @@ def init_waterfall_websocket(app: Flask):
                             break
                         if _claim_attempt < max_claim_attempts - 1:
                             time.sleep(0.4)
+                    if claim_err and "in use by waterfall" in claim_err:
+                        # Another waterfall session holds the receiver: a page
+                        # that was reloaded, a second tab, or a client that is
+                        # gone. The newest request takes over.
+                        replaced = stop_other_sessions(session)
+                        logger.info(f"Receiver held by another waterfall session; took over from {replaced}")
+                        claim_err = app_module.claim_sdr_device(device_index, "waterfall", sdr_type_str)
                     if claim_err:
+                        logger.warning(f"Waterfall start refused: {claim_err}")
                         ws.send(
                             json.dumps(
                                 {
@@ -1224,4 +1288,5 @@ def init_waterfall_websocket(app: Flask):
                 ws.sock.shutdown(socket.SHUT_RDWR)
             with suppress(Exception):
                 ws.sock.close()
+            _unregister_session(session)
             logger.info("WebSocket waterfall client disconnected")
