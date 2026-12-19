@@ -906,7 +906,13 @@ def export_aircraft() -> Response:
         return response
     else:
         return jsonify(
-            {"timestamp": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).replace(tzinfo=None).isoformat(), "aircraft": adsb_aircraft.values()}
+            {
+                "timestamp": __import__("datetime")
+                .datetime.now(__import__("datetime").timezone.utc)
+                .replace(tzinfo=None)
+                .isoformat(),
+                "aircraft": adsb_aircraft.values(),
+            }
         )
 
 
@@ -941,7 +947,10 @@ def export_wifi() -> Response:
     else:
         return jsonify(
             {
-                "timestamp": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).replace(tzinfo=None).isoformat(),
+                "timestamp": __import__("datetime")
+                .datetime.now(__import__("datetime").timezone.utc)
+                .replace(tzinfo=None)
+                .isoformat(),
                 "networks": wifi_networks.values(),
                 "clients": wifi_clients.values(),
             }
@@ -979,7 +988,10 @@ def export_bluetooth() -> Response:
     else:
         return jsonify(
             {
-                "timestamp": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).replace(tzinfo=None).isoformat(),
+                "timestamp": __import__("datetime")
+                .datetime.now(__import__("datetime").timezone.utc)
+                .replace(tzinfo=None)
+                .isoformat(),
                 "devices": bt_devices.values(),
                 "beacons": bt_beacons.values(),
             }
@@ -1369,6 +1381,16 @@ def kill_all() -> Response:
         from utils.subghz import get_subghz_manager
 
         get_subghz_manager().stop_all()
+    except Exception:
+        pass
+
+    # End waterfall sessions the proper way, so their capture is closed and
+    # the receiver really is free when the registry below says so.
+    try:
+        from routes.waterfall_websocket import stop_other_sessions
+
+        if stop_other_sessions(None):
+            killed.append("waterfall")
     except Exception:
         pass
 
