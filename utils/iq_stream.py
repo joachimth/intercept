@@ -7,8 +7,8 @@ regularly fails because the device has not been released yet.
 
 ``soapy_iq_stream`` (``tools/soapy_iq_stream.c``) keeps the device open and
 retunes on a command written to its stdin. It writes the same unsigned 8-bit
-I/Q as ``rx_sdr -F CU8``. It is optional: where it is not installed the
-callers keep using ``rx_sdr``.
+I/Q as ``rx_sdr -F CU8``, or signed 16-bit on request. It is optional: where
+it is not installed the callers keep using ``rx_sdr``.
 """
 
 from __future__ import annotations
@@ -40,7 +40,18 @@ def is_device_busy_error(stderr_text: str) -> bool:
     return any(marker in lowered for marker in DEVICE_BUSY_MARKERS)
 
 
-def build_retunable_iq_command(rx_sdr_cmd: list[str]) -> list[str] | None:
+def gain_argument(rx_sdr_cmd: list[str]) -> str:
+    """The gain a capture command asks for, as the helper spells it.
+
+    Empty when the command leaves the gain to the receiver.
+    """
+    for i, arg in enumerate(rx_sdr_cmd[:-1]):
+        if arg == "-g":
+            return str(rx_sdr_cmd[i + 1])
+    return ""
+
+
+def build_retunable_iq_command(rx_sdr_cmd: list[str], sample_bits: int = 8) -> list[str] | None:
     """Translate an ``rx_sdr`` capture command into one for the helper.
 
     Each SDR builder already knows its device string and how its gain is
@@ -79,7 +90,21 @@ def build_retunable_iq_command(rx_sdr_cmd: list[str]) -> list[str] | None:
         cmd.extend(["-g", taken["-g"]])
     if bias_t:
         cmd.append("-T")
+    if sample_bits == 16:
+        cmd.extend(["-b", "16"])
     return cmd
+
+
+def set_gain(process: Any, gain: str) -> bool:
+    """Ask a running helper to change gain. Empty means automatic."""
+    if process is None or process.poll() is not None or process.stdin is None:
+        return False
+    try:
+        process.stdin.write(f"G {gain or 'auto'}\n".encode())
+        process.stdin.flush()
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def retune(process: Any, frequency_mhz: float) -> bool:

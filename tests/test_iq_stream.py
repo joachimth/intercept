@@ -35,7 +35,7 @@ def test_sdrplay_command_keeps_device_and_gain_spelling(helper_installed):
         "-s",
         "2000000",
         "-g",
-        "IFGR=40",
+        "RFGR=3,AGC=1",
         "-T",
     ]
 
@@ -123,3 +123,43 @@ def test_retune_key_rejects_invalid_requests():
     assert _retune_key({"center_freq_mhz": 0, "sdr_type": "sdrplay"}) is None
     assert _retune_key({"center_freq_mhz": "abc", "sdr_type": "sdrplay"}) is None
     assert _retune_key({"center_freq_mhz": 98.0, "span_mhz": -1, "sdr_type": "sdrplay"}) is None
+
+
+def test_sixteen_bit_samples_on_request(helper_installed):
+    cmd = iq_stream.build_retunable_iq_command(_rx_sdr_cmd(SDRType.SDRPLAY), sample_bits=16)
+    assert cmd[-2:] == ["-b", "16"]
+    assert "-b" not in iq_stream.build_retunable_iq_command(_rx_sdr_cmd(SDRType.SDRPLAY))
+
+
+def test_sdrplay_gain_chooses_the_rf_step_and_keeps_agc():
+    """More gain is a lower RF gain-reduction step; the IF stage stays automatic."""
+    builder = SDRFactory.get_builder(SDRType.SDRPLAY)
+    assert builder.capture_gain(60) == "RFGR=0,AGC=1"
+    assert builder.capture_gain(40) == "RFGR=3,AGC=1"
+    assert builder.capture_gain(0) == "RFGR=9,AGC=1"
+    assert iq_stream.gain_argument(_rx_sdr_cmd(SDRType.SDRPLAY, gain=20)) == "RFGR=6,AGC=1"
+    assert iq_stream.gain_argument(_rx_sdr_cmd(SDRType.SDRPLAY)) == ""
+
+
+def test_set_gain_writes_a_command():
+    class Pipe:
+        def __init__(self):
+            self.written = b""
+
+        def write(self, data):
+            self.written += data
+
+        def flush(self):
+            pass
+
+    class Proc:
+        stdin = Pipe()
+
+        def poll(self):
+            return None
+
+    proc = Proc()
+    assert iq_stream.set_gain(proc, "RFGR=2,AGC=1")
+    assert iq_stream.set_gain(proc, "")
+    assert proc.stdin.written == b"G RFGR=2,AGC=1\nG auto\n"
+    assert not iq_stream.set_gain(None, "1")

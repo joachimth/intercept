@@ -26,11 +26,14 @@ except ImportError:
 
 from utils.iq_stream import (
     build_retunable_iq_command,
+    gain_argument,
     is_device_busy_error,
     wait_for_first_samples,
 )
 from utils.iq_stream import retune as retune_iq_capture
+from utils.iq_stream import set_gain as set_iq_capture_gain
 from utils.logging import get_logger
+from utils.monitor_demod import MonitorDemodulator
 from utils.process import register_process, safe_terminate, unregister_process
 from utils.sdr import SDRFactory, SDRType
 from utils.sdr.base import SDRCapabilities, SDRDevice
@@ -40,6 +43,7 @@ from utils.waterfall_fft import (
     build_binary_frame,
     compute_power_spectrum,
     cs8_to_complex,
+    cs16_to_complex,
     cu8_to_complex,
     quantize_to_uint8,
 )
@@ -271,83 +275,45 @@ def _push_shared_audio_chunk(chunk: bytes) -> None:
         _shared_audio_queue.put_nowait(chunk)
 
 
-def _demodulate_monitor_audio(
-    samples: np.ndarray,
-    sample_rate: int,
-    center_mhz: float,
-    monitor_freq_mhz: float,
-    modulation: str,
-    squelch: int,
-    rotator_phase: float = 0.0,
-) -> tuple[bytes | None, float]:
-    if samples.size < 32 or sample_rate <= 0:
-        return None, float(rotator_phase)
+# Set when something about the signal path changed (gain, mode, frequency), so
+# that the reader logs the levels soon after rather than at its next interval.
+_level_report_due = threading.Event()
 
-    fs = float(sample_rate)
-    freq_offset_hz = (float(monitor_freq_mhz) - float(center_mhz)) * 1e6
-    nyquist = fs * 0.5
-    if abs(freq_offset_hz) > nyquist * 0.98:
-        return None, float(rotator_phase)
 
-    phase_inc = (2.0 * np.pi * freq_offset_hz) / fs
-    n = np.arange(samples.size, dtype=np.float64)
-    rotator = np.exp(-1j * (float(rotator_phase) + phase_inc * n)).astype(np.complex64)
-    next_phase = float((float(rotator_phase) + phase_inc * samples.size) % (2.0 * np.pi))
-    shifted = samples * rotator
-
-    mod = str(modulation or "wfm").lower().strip()
-    target_bb = 220000.0 if mod == "wfm" else 48000.0
-    pre_decim = max(1, int(fs // target_bb))
-    if pre_decim > 1:
-        usable = (shifted.size // pre_decim) * pre_decim
-        if usable < pre_decim:
-            return None, next_phase
-        shifted = shifted[:usable].reshape(-1, pre_decim).mean(axis=1)
-    fs1 = fs / pre_decim
-    if shifted.size < 16:
-        return None, next_phase
-
-    if mod in ("wfm", "fm"):
-        audio = np.angle(shifted[1:] * np.conj(shifted[:-1])).astype(np.float32)
-    elif mod == "am":
-        envelope = np.abs(shifted).astype(np.float32)
-        audio = envelope - float(np.mean(envelope))
-    elif mod == "usb":
-        audio = np.real(shifted).astype(np.float32)
-    elif mod == "lsb":
-        audio = -np.real(shifted).astype(np.float32)
-    else:
-        audio = np.real(shifted).astype(np.float32)
-
-    if audio.size < 8:
-        return None, next_phase
-
-    audio = audio - float(np.mean(audio))
-
-    if mod in ("fm", "am", "usb", "lsb"):
-        taps = int(max(1, min(31, fs1 / 12000.0)))
-        if taps > 1:
-            kernel = np.ones(taps, dtype=np.float32) / float(taps)
-            audio = np.convolve(audio, kernel, mode="same")
-
-    out_len = int(audio.size * AUDIO_SAMPLE_RATE / fs1)
-    if out_len < 32:
-        return None, next_phase
-    x_old = np.linspace(0.0, 1.0, audio.size, endpoint=False, dtype=np.float32)
-    x_new = np.linspace(0.0, 1.0, out_len, endpoint=False, dtype=np.float32)
-    audio = np.interp(x_new, x_old, audio).astype(np.float32)
-
-    rms = float(np.sqrt(np.mean(audio * audio) + 1e-12))
-    level = min(100.0, rms * 450.0)
-    if squelch > 0 and level < float(squelch):
-        audio.fill(0.0)
-
-    peak = float(np.max(np.abs(audio))) if audio.size else 0.0
-    if peak > 0:
-        audio = audio * min(20.0, 0.85 / peak)
-
-    pcm = np.clip(audio, -1.0, 1.0)
-    return (pcm * 32767.0).astype(np.int16).tobytes(), next_phase
+def _signal_report(samples: np.ndarray, sample_rate: int, offset_hz: float | None, audio_chunk: bytes | None) -> str:
+    """One log line on how the receiver is driven and how good the monitored
+    signal is. Without it a log cannot tell too little gain from too much, or
+    a weak station from a fault."""
+    magnitude = np.abs(samples)
+    rms = float(np.sqrt(np.mean(magnitude * magnitude)))
+    text = (
+        f"I/Q level: {20 * np.log10(max(rms, 1e-6)):.0f} dBFS average, "
+        f"{20 * np.log10(max(float(magnitude.max()), 1e-6)):.0f} dBFS peak, "
+        f"{100 * float(np.mean(magnitude > 0.98)):.2f} % clipped"
+    )
+    if offset_hz is not None and samples.size >= 8192:
+        size = 8192
+        blocks = samples[: samples.size // size * size].reshape(-1, size)[:8]
+        power = np.mean(np.abs(np.fft.fft(blocks * np.hanning(size), axis=1)) ** 2, axis=0)
+        freqs = np.fft.fftfreq(size, 1.0 / sample_rate)
+        channel = power[np.abs(freqs - offset_hz) <= 90000.0]
+        floor = float(np.percentile(power, 15))
+        if channel.size and floor > 0:
+            text += (
+                f"; monitored channel at {offset_hz / 1000:+.1f} kHz is "
+                f"{10 * np.log10(max(float(channel.mean()), 1e-20) / floor):.0f} dB above the noise floor"
+            )
+    if audio_chunk:
+        audio = np.frombuffer(audio_chunk, dtype=np.int16).astype(np.float32) / 32768.0
+        if audio.size > 1:
+            energy = float(np.mean(audio * audio))
+            # White noise scores 2, speech and music well under 0.5.
+            roughness = float(np.mean(np.diff(audio) ** 2)) / energy if energy > 1e-9 else 0.0
+            text += (
+                f"; audio {10 * np.log10(max(energy, 1e-9)):.0f} dBFS average, "
+                f"{20 * np.log10(max(float(np.abs(audio).max()), 1e-5)):.0f} dBFS peak, roughness {roughness:.2f}"
+            )
+    return text
 
 
 def _parse_center_freq_mhz(payload: dict[str, Any]) -> float:
@@ -556,6 +522,7 @@ def init_waterfall_websocket(app: Flask):
         iq_process = None
         # Set while iq_process is a capture that can be retuned without a restart
         iq_retune_key = None
+        iq_sample_bytes = 2  # bytes per I/Q sample on the capture's pipe
         iq_bytes_read = [0]
         # Monotonic time the reader last got samples; watched by the main loop
         iq_last_data = [time.monotonic()]
@@ -888,8 +855,18 @@ def init_waterfall_websocket(app: Flask):
 
                     # Prefer a capture that can be retuned in place, where the
                     # helper is installed; rx_sdr stays as the fallback.
-                    retunable_cmd = build_retunable_iq_command(iq_cmd) if to_complex is cu8_to_complex else None
+                    # The helper is asked for 16-bit samples: eight bits are too
+                    # few for a receiver whose automatic gain keeps well below
+                    # full scale.
+                    retunable_cmd = (
+                        build_retunable_iq_command(iq_cmd, sample_bits=16) if to_complex is cu8_to_complex else None
+                    )
                     use_retunable = retunable_cmd is not None
+                    if retune_in_place:
+                        if iq_sample_bytes == 4:
+                            to_complex = cs16_to_complex
+                    elif use_retunable:
+                        to_complex = cs16_to_complex
 
                     # Spawn I/Q capture process (retry to handle USB release lag)
                     max_attempts = 3 if was_restarting else 1
@@ -916,6 +893,7 @@ def init_waterfall_websocket(app: Flask):
                                 if iq_process.stderr:
                                     _log_capture_stderr(iq_process.stderr)
                                 iq_retune_key = retune_key if use_retunable else None
+                                iq_sample_bytes = 4 if use_retunable else 2
                                 iq_bytes_read = [0]
                                 break  # Process started successfully
 
@@ -1038,14 +1016,15 @@ def init_waterfall_websocket(app: Flask):
                         _skip_bytes=0,
                         _consumed=None,
                         _last_data=None,
+                        _sample_bytes=2,
                     ):
                         """Read I/Q from subprocess, compute FFT, enqueue binary frames."""
                         required_fft_samples = _fft_size * _avg_count
                         timeslice_samples = max(required_fft_samples, int(_sample_rate / max(1, _fps)))
-                        bytes_per_frame = timeslice_samples * 2
+                        bytes_per_frame = timeslice_samples * _sample_bytes
                         frame_interval = 1.0 / _fps
-                        monitor_rotator_phase = 0.0
-                        last_monitor_offset_hz = None
+                        monitor_demod = None
+                        report_at = _fps
 
                         if _consumed is None:
                             _consumed = [0]
@@ -1058,8 +1037,10 @@ def init_waterfall_websocket(app: Flask):
                             # middle of a sample. I and Q alternate byte by byte,
                             # so starting on the wrong byte swaps them: a mirrored
                             # spectrum and no audio. Step back onto an I byte.
-                            if _consumed[0] % 2:
-                                _consumed[0] += len(proc.stdout.read(1))
+                            # (With 16-bit samples, back onto a whole sample.)
+                            misaligned = _consumed[0] % _sample_bytes
+                            if misaligned:
+                                _consumed[0] += len(proc.stdout.read(_sample_bytes - misaligned))
                             # After an in-place retune the pipe still holds samples
                             # from the old frequency; they must not be drawn at the new one.
                             while _skip_bytes > 0 and not stop_evt.is_set():
@@ -1087,7 +1068,7 @@ def init_waterfall_websocket(app: Flask):
                                     _consumed[0] += len(chunk)
                                     _last_data[0] = time.monotonic()
 
-                                if len(raw) < _fft_size * 2:
+                                if len(raw) < _fft_size * _sample_bytes:
                                     if not stop_evt.is_set():
                                         logger.warning(
                                             f"I/Q stream ended (capture exit code {proc.poll()}); waterfall stops"
@@ -1095,7 +1076,7 @@ def init_waterfall_websocket(app: Flask):
                                     break
 
                                 # Process FFT pipeline
-                                samples = _to_complex(raw)
+                                samples = _to_complex(raw[: len(raw) - len(raw) % _sample_bytes])
                                 fft_samples = (
                                     samples[-required_fft_samples:] if len(samples) > required_fft_samples else samples
                                 )
@@ -1127,24 +1108,29 @@ def init_waterfall_websocket(app: Flask):
                                     center_mhz_cfg = float(monitor_cfg.get("center_mhz", _center_mhz))
                                     monitor_mhz_cfg = float(monitor_cfg.get("monitor_freq_mhz", _center_mhz))
                                     offset_hz = (monitor_mhz_cfg - center_mhz_cfg) * 1e6
-                                    if last_monitor_offset_hz is None or abs(offset_hz - last_monitor_offset_hz) > 1.0:
-                                        monitor_rotator_phase = 0.0
-                                        last_monitor_offset_hz = offset_hz
-
-                                    audio_chunk, monitor_rotator_phase = _demodulate_monitor_audio(
-                                        samples=samples,
-                                        sample_rate=_sample_rate,
-                                        center_mhz=center_mhz_cfg,
-                                        monitor_freq_mhz=monitor_mhz_cfg,
-                                        modulation=monitor_cfg.get("modulation", "wfm"),
-                                        squelch=int(monitor_cfg.get("squelch", 0)),
-                                        rotator_phase=monitor_rotator_phase,
+                                    modulation_cfg = str(monitor_cfg.get("modulation", "wfm")).lower()
+                                    if monitor_demod is None or monitor_demod.requested_modulation != modulation_cfg:
+                                        monitor_demod = MonitorDemodulator(_sample_rate, modulation_cfg, offset_hz)
+                                    else:
+                                        monitor_demod.set_offset(offset_hz)
+                                    audio_chunk = monitor_demod.process(
+                                        samples, squelch=int(monitor_cfg.get("squelch", 0))
                                     )
                                     if audio_chunk:
                                         _push_shared_audio_chunk(audio_chunk)
                                 else:
-                                    monitor_rotator_phase = 0.0
-                                    last_monitor_offset_hz = None
+                                    monitor_demod = None
+                                    offset_hz = None
+                                    audio_chunk = None
+
+                                # Levels, a second after starting, then every
+                                # 15 s, and soon after anything changed.
+                                if _level_report_due.is_set():
+                                    _level_report_due.clear()
+                                    report_at = frames_out + max(1, _fps // 2)
+                                if frames_out == report_at:
+                                    report_at = frames_out + _fps * 15
+                                    logger.info(_signal_report(samples, _sample_rate, offset_hz, audio_chunk))
 
                                 # Pace to target FPS
                                 elapsed = time.monotonic() - frame_start
@@ -1171,9 +1157,10 @@ def init_waterfall_websocket(app: Flask):
                             db_min,
                             db_max,
                             to_complex,
-                            int(sample_rate * IQ_RETUNE_SKIP_SECONDS) * 2 if retune_in_place else 0,
+                            int(sample_rate * IQ_RETUNE_SKIP_SECONDS) * iq_sample_bytes if retune_in_place else 0,
                             iq_bytes_read,
                             iq_last_data,
+                            iq_sample_bytes,
                         ),
                         daemon=True,
                     )
@@ -1227,6 +1214,7 @@ def init_waterfall_websocket(app: Flask):
                         continue
 
                     monitor_enabled = bool(shared.get("monitor_enabled"))
+                    _level_report_due.set()
                     _set_shared_monitor(
                         enabled=monitor_enabled,
                         frequency_mhz=vfo_freq_mhz,
@@ -1244,6 +1232,35 @@ def init_waterfall_websocket(app: Flask):
                             }
                         )
                     )
+
+                elif cmd == "gain":
+                    # Gain changes on the running capture: nothing restarts and
+                    # the audio carries on.
+                    if not iq_process or iq_process.poll() is not None or iq_retune_key is None:
+                        # A capture that takes its gain only when it starts
+                        # (rtl_sdr, rx_sdr): the client restarts it.
+                        ws.send(json.dumps({"status": "gain", "restart": True}))
+                        continue
+                    try:
+                        gain_raw = data.get("gain")
+                        new_gain = None if gain_raw is None or str(gain_raw).lower() == "auto" else float(gain_raw)
+                        gain_sdr_type = _resolve_sdr_type(str(iq_retune_key[0]))
+                        gain_cmd = SDRFactory.get_builder(gain_sdr_type).build_iq_capture_command(
+                            device=_build_dummy_device(int(iq_retune_key[1]), gain_sdr_type),
+                            frequency_mhz=capture_center_mhz,
+                            sample_rate=int(iq_retune_key[2]),
+                            gain=new_gain,
+                        )
+                    except (TypeError, ValueError, NotImplementedError) as exc:
+                        ws.send(json.dumps({"status": "error", "message": f"Invalid gain: {exc}"}))
+                        continue
+                    if not set_iq_capture_gain(iq_process, gain_argument(gain_cmd)):
+                        ws.send(json.dumps({"status": "error", "message": "Could not set gain"}))
+                        continue
+                    # A later start that asks for this gain finds the capture as it wants it.
+                    iq_retune_key = (*iq_retune_key[:3], new_gain, *iq_retune_key[4:])
+                    _level_report_due.set()
+                    ws.send(json.dumps({"status": "gain", "gain": "auto" if new_gain is None else new_gain}))
 
                 elif cmd == "stop":
                     stop_event.set()

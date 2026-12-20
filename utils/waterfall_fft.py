@@ -41,6 +41,13 @@ def cs8_to_complex(raw: bytes) -> np.ndarray:
     return iq[0::2] + 1j * iq[1::2]
 
 
+def cs16_to_complex(raw: bytes) -> np.ndarray:
+    """Convert signed 16-bit I/Q (native byte order) to complex64."""
+    iq = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+    iq /= 32768.0
+    return iq.view(np.complex64)
+
+
 def compute_power_spectrum(
     samples: np.ndarray,
     fft_size: int = 1024,
