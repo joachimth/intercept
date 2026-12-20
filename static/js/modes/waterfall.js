@@ -70,9 +70,12 @@ const Waterfall = (function () {
         engine: 'none', starts: 0, lastStartMs: null, scheduledSec: 0, underruns: 0, dropped: 0,
         retunes: 0, lastRetuneMs: null,
     };
+    // What the audio itself is like, for the self-test: summed since the last
+    // audioQuality(true). Roughness is the energy of the sample-to-sample
+    // change over the energy of the signal: about 2 for white noise, well
+    // under 0.5 for speech and music.
+    const _pcmQuality = { samples: 0, energy: 0, diffEnergy: 0, peak: 0, clipped: 0 };
     const PCM_LEAD_SEC = 0.08;
-    const PCM_RETUNE_LEAD_SEC = 0.03;
-    const PCM_EASE_IN_RATE = 0.85;
     const PCM_LEAD_MAX_SEC = 0.5;
     let _pcmLead = PCM_LEAD_SEC;
     let _lastRetuneSentAt = 0;
@@ -894,23 +897,16 @@ const Waterfall = (function () {
             // First block, or the stream fell behind: start a little ahead.
             let lead = _pcmLead;
             if (state.flushed) {
-                // First block of a new frequency: the listener is waiting
-                // for it, so it plays almost at once. If the next block is
-                // late, the ordinary margin is restored below.
+                // First block of a new frequency. It starts with the same
+                // margin as any other: starting sooner meant playing the
+                // first second slower to rebuild the margin, and that was
+                // heard as a change of pitch after every retune.
                 state.flushed = false;
-                state.retunedAt = now;
-                lead = Math.min(_pcmLead, PCM_RETUNE_LEAD_SEC);
-                state.easeIn = true;
             } else if (state.first) {
-                state.easeIn = false;
                 _pcmStats.underruns += 1;
                 // A gap was audible: keep a little more in hand from now on
-                // (slow or jittery links), up to half a second. A gap right
-                // after a retune is the price of the short start, not a
-                // sign of a slow link.
-                if (now - (state.retunedAt || 0) > 1.0) {
-                    _pcmLead = Math.min(PCM_LEAD_MAX_SEC, _pcmLead + 0.06);
-                }
+                // (slow or jittery links), up to half a second.
+                _pcmLead = Math.min(PCM_LEAD_MAX_SEC, _pcmLead + 0.06);
             }
             state.nextTime = now + lead;
         } else if (state.nextTime - now > _pcmLead + PCM_MAX_AHEAD_SEC) {
@@ -918,20 +914,23 @@ const Waterfall = (function () {
             _pcmStats.dropped += 1;
             return;
         }
+        let previous = floats.length ? floats[0] : 0;
+        for (let i = 0; i < floats.length; i++) {
+            const value = floats[i];
+            const magnitude = value < 0 ? -value : value;
+            _pcmQuality.energy += value * value;
+            _pcmQuality.diffEnergy += (value - previous) * (value - previous);
+            if (magnitude > _pcmQuality.peak) _pcmQuality.peak = magnitude;
+            if (magnitude > 0.985) _pcmQuality.clipped += 1;
+            previous = value;
+        }
+        _pcmQuality.samples += floats.length;
         const buffer = ctx.createBuffer(1, floats.length, rate);
         buffer.copyToChannel(floats, 0);
         const src = ctx.createBufferSource();
         src.buffer = buffer;
         src.connect(_pcmGain);
         src.onended = () => state.sources.delete(src);
-        // After the short start the margin is rebuilt without a pause: the
-        // first blocks play a little slower until the usual lead is back.
-        let speed = 1;
-        if (state.easeIn) {
-            if (state.nextTime - now < _pcmLead) speed = PCM_EASE_IN_RATE;
-            else state.easeIn = false;
-        }
-        src.playbackRate.value = speed;
         src.start(state.nextTime);
         state.sources.add(src);
         if (state.awaitRetune) {
@@ -941,7 +940,7 @@ const Waterfall = (function () {
                 (performance.now() - state.retuneT0) + Math.max(0, state.nextTime - now) * 1000
             );
         }
-        state.nextTime += floats.length / rate / speed;
+        state.nextTime += floats.length / rate;
         _pcmStats.scheduledSec += floats.length / rate;
         if (!state.first) {
             state.first = true;
@@ -1086,6 +1085,22 @@ const Waterfall = (function () {
         }
         _pcmStats.engine = 'pcm';
         return { ok: true, player: null, pcm: true };
+    }
+
+    function audioQuality(reset = false) {
+        const q = _pcmQuality;
+        const db = (x) => (x > 0 ? Math.round(10 * Math.log10(x) * 10) / 10 : null);
+        const out = {
+            seconds: Math.round(q.samples / 480) / 100,
+            levelDb: q.samples ? db(q.energy / q.samples) : null,
+            peakDb: q.peak > 0 ? Math.round(200 * Math.log10(q.peak)) / 10 : null,
+            clippedPct: q.samples ? Math.round(10000 * q.clipped / q.samples) / 100 : 0,
+            roughness: q.energy > 0 ? Math.round(100 * q.diffEnergy / q.energy) / 100 : null,
+        };
+        if (reset) {
+            q.samples = 0; q.energy = 0; q.diffEnergy = 0; q.peak = 0; q.clipped = 0;
+        }
+        return out;
     }
 
     function audioStats() {
@@ -2026,7 +2041,9 @@ const Waterfall = (function () {
         _endMhz = _currentCenter() + safeSpan / 2;
         _drawFreqAxis();
 
-        if (_monitoring) _queueMonitorAdjust(retuneDelayMs, { allowSharedTune: false });
+        if (_monitoring && !_isSharedMonitorActive()) {
+            _queueMonitorAdjust(retuneDelayMs, { allowSharedTune: false });
+        }
         if (_running) _queueRetune(retuneDelayMs);
         return safeSpan;
     }
@@ -2272,7 +2289,11 @@ const Waterfall = (function () {
             if (!el) return;
             const evt = el.tagName === 'INPUT' && el.type === 'text' ? 'blur' : 'change';
             el.addEventListener(evt, () => {
-                if (_monitoring && (id === 'wfGain' || id === 'wfBiasT')) {
+                if (id === 'wfGain' && _sendGainCmd()) return;
+                // With the monitor on the waterfall's own capture there is
+                // nothing separate to restart: the waterfall start below
+                // carries the change, and the audio stays connected.
+                if (_monitoring && !_isSharedMonitorActive() && (id === 'wfGain' || id === 'wfBiasT')) {
                     _queueMonitorAdjust(280, { allowSharedTune: false });
                 }
                 if (_running) _queueRetune(180);
@@ -2315,6 +2336,11 @@ const Waterfall = (function () {
                 if (gainValue) gainValue.textContent = String(g);
             });
             gain.addEventListener('change', () => {
+                // One gain for the receiver: the slider and the Gain field
+                // in the settings are the same value.
+                const field = document.getElementById('wfGain');
+                if (field) field.value = String(parseInt(gain.value, 10) || 0);
+                if (_sendGainCmd()) return;
                 if (_monitoring) _queueMonitorAdjust(180, { allowSharedTune: false });
             });
         }
@@ -2411,6 +2437,23 @@ const Waterfall = (function () {
             ppm,
             biasT,
         };
+    }
+
+    // Changes gain on the running capture without restarting anything.
+    // False when there is no waterfall connection to carry it.
+    function _sendGainCmd() {
+        if (_transport !== 'ws' || !_running || !_ws || _ws.readyState !== WebSocket.OPEN) return false;
+        const raw = String(document.getElementById('wfGain')?.value || 'AUTO').trim();
+        const numeric = parseFloat(raw);
+        const gain = raw.toUpperCase() === 'AUTO' || !Number.isFinite(numeric) ? 'auto' : numeric;
+        const slider = document.getElementById('wfMonitorGain');
+        if (slider && gain !== 'auto') {
+            slider.value = String(Math.round(numeric));
+            const shown = document.getElementById('wfMonitorGainValue');
+            if (shown) shown.textContent = slider.value;
+        }
+        _ws.send(JSON.stringify({ cmd: 'gain', gain }));
+        return true;
     }
 
     function _sendWsStartCmd() {
@@ -2707,6 +2750,16 @@ const Waterfall = (function () {
                         _queueMonitorRetune(_monitorSource === 'waterfall' ? 120 : 80);
                     } else if (_pendingSharedMonitorRearm) {
                         _pendingSharedMonitorRearm = false;
+                    }
+                } else if (msg.status === 'gain') {
+                    if (msg.restart) {
+                        // This receiver takes its gain only when it starts.
+                        if (_monitoring && !_isSharedMonitorActive()) {
+                            _queueMonitorAdjust(180, { allowSharedTune: false });
+                        }
+                        _queueRetune(0);
+                    } else {
+                        _setStatus(`Gain ${msg.gain === 'auto' ? 'automatic' : msg.gain}`);
                     }
                 } else if (msg.status === 'tuned') {
                     if (_onRetuneRequired(msg)) return;
@@ -3325,6 +3378,12 @@ const Waterfall = (function () {
     }
 
     async function start() {
+        if (_isSharedMonitorActive()) {
+            // Start on a waterfall that is already running, with the monitor
+            // listening on it: apply the settings and leave the audio alone.
+            _sendStartCmd();
+            return;
+        }
         if (_monitoring) {
             await stopMonitor({ resumeWaterfall: false });
         }
@@ -3725,6 +3784,7 @@ const Waterfall = (function () {
         stop,
         stepFreq,
         audioStats,
+        audioQuality,
         zoomIn,
         zoomOut,
         zoomBy,

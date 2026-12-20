@@ -12,8 +12,8 @@
  *     G <gain>    set gain: a number, or name=value[,name=value...]
  *     Q           stop
  *
- * Output is unsigned 8-bit interleaved I/Q on stdout, the same as
- * "rx_sdr -F CU8", so it is a drop-in source for the waterfall.
+ * Output is interleaved I/Q on stdout: unsigned 8-bit by default, the same as
+ * "rx_sdr -F CU8", or signed 16-bit with -b 16.
  *
  * Build: cc -O2 -o soapy_iq_stream soapy_iq_stream.c -lSoapySDR
  */
@@ -50,33 +50,63 @@ static double now_seconds(void)
 static void usage(const char *prog)
 {
     fprintf(stderr,
-            "Usage: %s -d <soapy device args> -f <hz> -s <sample rate> [-g <gain>] [-c <channel>] [-T]\n"
+            "Usage: %s -d <soapy device args> -f <hz> -s <sample rate> [-g <gain>] [-c <channel>] [-b 8|16] [-T]\n"
             "  -g  a number (overall gain) or name=value[,name=value...]; omit for automatic gain\n"
             "  -T  enable the bias tee, where the driver has one\n"
             "Commands on stdin: 'F <hz>' retune, 'G <gain>' set gain, 'Q' quit.\n"
-            "Writes unsigned 8-bit I/Q to stdout.\n",
+            "  -b  bits per sample on stdout: 8 (unsigned, the default) or 16 (signed)\n"
+            "Writes interleaved I/Q to stdout.\n",
             prog);
 }
 
-/* A number sets the overall gain; name=value pairs set individual stages. */
+/* What the receiver ended up with, so that the log shows it. */
+static void report_gain(SoapySDRDevice *dev, size_t channel)
+{
+    char line[512];
+    int used = snprintf(line, sizeof(line), "gain: %s, overall %.1f dB",
+                        SoapySDRDevice_getGainMode(dev, SOAPY_SDR_RX, channel) ? "automatic" : "manual",
+                        SoapySDRDevice_getGain(dev, SOAPY_SDR_RX, channel));
+    size_t count = 0;
+    char **names = SoapySDRDevice_listGains(dev, SOAPY_SDR_RX, channel, &count);
+    for (size_t i = 0; i < count && used > 0 && (size_t)used < sizeof(line); i++) {
+        used += snprintf(line + used, sizeof(line) - (size_t)used, ", %s=%.0f", names[i],
+                         SoapySDRDevice_getGainElement(dev, SOAPY_SDR_RX, channel, names[i]));
+    }
+    SoapySDRStrings_clear(&names, count);
+    fprintf(stderr, "%s\n", line);
+}
+
+/* Nothing: automatic gain. A number: the overall gain. name=value pairs set
+ * individual stages, and AGC=1 among them keeps automatic gain on for the
+ * stages it controls (an SDRplay sets its IF gain itself and is told only
+ * the RF stage). */
 static void apply_gain(SoapySDRDevice *dev, size_t channel, const char *spec)
 {
-    if (spec == NULL || *spec == '\0') {
+    if (spec == NULL || *spec == '\0' || strcmp(spec, "auto") == 0) {
         SoapySDRDevice_setGainMode(dev, SOAPY_SDR_RX, channel, true);
+        report_gain(dev, channel);
         return;
     }
-    SoapySDRDevice_setGainMode(dev, SOAPY_SDR_RX, channel, false);
     if (strchr(spec, '=') == NULL) {
+        SoapySDRDevice_setGainMode(dev, SOAPY_SDR_RX, channel, false);
         if (SoapySDRDevice_setGain(dev, SOAPY_SDR_RX, channel, atof(spec)) != 0)
             fprintf(stderr, "setGain failed: %s\n", SoapySDRDevice_lastError());
+        report_gain(dev, channel);
         return;
     }
     SoapySDRKwargs stages = SoapySDRKwargs_fromString(spec);
+    bool automatic = false;
     for (size_t i = 0; i < stages.size; i++) {
+        if (strcmp(stages.keys[i], "AGC") == 0) automatic = atoi(stages.vals[i]) != 0;
+    }
+    SoapySDRDevice_setGainMode(dev, SOAPY_SDR_RX, channel, automatic);
+    for (size_t i = 0; i < stages.size; i++) {
+        if (strcmp(stages.keys[i], "AGC") == 0) continue;
         if (SoapySDRDevice_setGainElement(dev, SOAPY_SDR_RX, channel, stages.keys[i], atof(stages.vals[i])) != 0)
             fprintf(stderr, "setGainElement %s failed: %s\n", stages.keys[i], SoapySDRDevice_lastError());
     }
     SoapySDRKwargs_clear(&stages);
+    report_gain(dev, channel);
 }
 
 static void handle_command(SoapySDRDevice *dev, size_t channel, char *line)
@@ -157,15 +187,17 @@ int main(int argc, char **argv)
     double frequency = 0, sample_rate = 0;
     size_t channel = 0;
     int bias_tee = 0;
+    int sample_bits = 8;
     int opt;
 
-    while ((opt = getopt(argc, argv, "d:f:s:g:c:Th")) != -1) {
+    while ((opt = getopt(argc, argv, "d:f:s:g:c:b:Th")) != -1) {
         switch (opt) {
         case 'd': device_args = optarg; break;
         case 'f': frequency = atof(optarg); break;
         case 's': sample_rate = atof(optarg); break;
         case 'g': gain = optarg; break;
         case 'c': channel = (size_t)atoi(optarg); break;
+        case 'b': sample_bits = atoi(optarg) == 16 ? 16 : 8; break;
         case 'T': bias_tee = 1; break;
         case 'h': usage(argv[0]); return 0;
         default: usage(argv[0]); return 2;
@@ -227,7 +259,7 @@ int main(int argc, char **argv)
     if (block < 1024) block = 1024;
     if (block > 65536) block = 65536;
     samples = malloc(block * 2 * sizeof(float));
-    bytes = malloc(block * 2);
+    bytes = malloc(block * 2 * (size_t)(sample_bits / 8));
     if (samples == NULL || bytes == NULL) {
         fprintf(stderr, "out of memory\n");
         goto done;
@@ -323,9 +355,21 @@ int main(int argc, char **argv)
         read_errors = 0;
 
         size_t count = (size_t)got * 2;
-        for (size_t i = 0; i < count; i++) {
-            float scaled = samples[i] * 127.5f + 127.5f;
-            bytes[i] = scaled <= 0.0f ? 0 : (scaled >= 255.0f ? 255 : (uint8_t)scaled);
+        if (sample_bits == 16) {
+            /* Signed 16-bit, native byte order. Eight bits leave a receiver
+             * whose automatic gain sits well below full scale (an SDRplay
+             * aims 30 dB down) with only three or four bits of signal. */
+            int16_t *words = (int16_t *)bytes;
+            for (size_t i = 0; i < count; i++) {
+                float scaled = samples[i] * 32767.0f;
+                words[i] = scaled <= -32768.0f ? -32768 : (scaled >= 32767.0f ? 32767 : (int16_t)scaled);
+            }
+            count *= 2;
+        } else {
+            for (size_t i = 0; i < count; i++) {
+                float scaled = samples[i] * 127.5f + 127.5f;
+                bytes[i] = scaled <= 0.0f ? 0 : (scaled >= 255.0f ? 255 : (uint8_t)scaled);
+            }
         }
         written += count;
         if (write_all(bytes, count) != 0) {
