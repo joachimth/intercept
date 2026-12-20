@@ -223,16 +223,18 @@ class SDRPlayCommandBuilder(CommandBuilder):
     def capture_gain(gain: float) -> str:
         """Gain for an I/Q capture, from the 0-60 scale the interface uses.
 
-        An SDRplay has two stages. The IF stage is best left to the
-        receiver's own automatic gain, which holds the level at the converter
-        steady. What is worth choosing is the RF stage, set as a "gain
-        reduction" step from 0 (most gain) to 9 (least) on the RSP1A/RSP1B:
-        more of it when strong stations overload the front end, less for weak
-        signals. So a higher gain here is a lower step, and the IF stage
-        stays automatic.
+        An SDRplay has two stages, both set as a "gain reduction": the RF
+        stage in steps from 0 (most gain) to 9 (least) on the RSP1A/RSP1B,
+        and the IF stage from 20 dB (most gain) to 59 dB (least). A number
+        here is a fixed setting of both with the receiver's automatic gain
+        off, so the slider visibly changes the level: 0 is the least gain
+        the receiver has and 60 the most. Automatic gain is what the
+        interface asks for when it sends no number at all.
         """
-        step = round((60.0 - max(0.0, min(60.0, float(gain)))) * 9.0 / 60.0)
-        return f"RFGR={int(step)},AGC=1"
+        level = max(0.0, min(60.0, float(gain)))
+        step = round((60.0 - level) * 9.0 / 60.0)
+        if_reduction = round(59.0 - level * 39.0 / 60.0)
+        return f"RFGR={int(step)},IFGR={int(if_reduction)},AGC=0"
 
     def get_capabilities(self) -> SDRCapabilities:
         """Return SDRPlay capabilities."""

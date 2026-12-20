@@ -35,7 +35,7 @@ def test_sdrplay_command_keeps_device_and_gain_spelling(helper_installed):
         "-s",
         "2000000",
         "-g",
-        "RFGR=3,AGC=1",
+        "RFGR=3,IFGR=33,AGC=0",
         "-T",
     ]
 
@@ -134,10 +134,10 @@ def test_sixteen_bit_samples_on_request(helper_installed):
 def test_sdrplay_gain_chooses_the_rf_step_and_keeps_agc():
     """More gain is a lower RF gain-reduction step; the IF stage stays automatic."""
     builder = SDRFactory.get_builder(SDRType.SDRPLAY)
-    assert builder.capture_gain(60) == "RFGR=0,AGC=1"
-    assert builder.capture_gain(40) == "RFGR=3,AGC=1"
-    assert builder.capture_gain(0) == "RFGR=9,AGC=1"
-    assert iq_stream.gain_argument(_rx_sdr_cmd(SDRType.SDRPLAY, gain=20)) == "RFGR=6,AGC=1"
+    assert builder.capture_gain(60) == "RFGR=0,IFGR=20,AGC=0"
+    assert builder.capture_gain(40) == "RFGR=3,IFGR=33,AGC=0"
+    assert builder.capture_gain(0) == "RFGR=9,IFGR=59,AGC=0"
+    assert iq_stream.gain_argument(_rx_sdr_cmd(SDRType.SDRPLAY, gain=20)) == "RFGR=6,IFGR=46,AGC=0"
     assert iq_stream.gain_argument(_rx_sdr_cmd(SDRType.SDRPLAY)) == ""
 
 

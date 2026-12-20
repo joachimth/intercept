@@ -331,6 +331,17 @@ def _parse_center_freq_mhz(payload: dict[str, Any]) -> float:
     return raw
 
 
+def _parse_gain(raw: Any) -> float | None:
+    """Gain from a client: None for automatic, otherwise a number.
+
+    The command builders read a gain of zero as "not set", so the bottom of
+    the slider is nudged just above zero to stay a manual setting.
+    """
+    if raw is None or str(raw).strip().lower() in ("", "auto"):
+        return None
+    return max(float(raw), 0.01)
+
+
 def _parse_span_mhz(payload: dict[str, Any]) -> float:
     """Parse display span in MHz from mixed payload formats."""
     if payload.get("span_hz") is not None:
@@ -427,7 +438,7 @@ def _retune_key(payload: dict[str, Any]) -> tuple | None:
         sdr_type = _resolve_sdr_type(sdr_type_str)
         caps = SDRFactory.get_builder(sdr_type).get_capabilities()
         gain_raw = data.get("gain")
-        gain = None if gain_raw is None or str(gain_raw).lower() == "auto" else float(gain_raw)
+        gain = _parse_gain(gain_raw)
         ppm = data.get("ppm")
         if ppm is not None:
             ppm = validate_ppm(ppm)
@@ -691,10 +702,7 @@ def init_waterfall_websocket(app: Flask):
                         )
                         span_mhz = _parse_span_mhz(data)
                         gain_raw = data.get("gain")
-                        if gain_raw is None or str(gain_raw).lower() == "auto":
-                            gain = None
-                        else:
-                            gain = float(gain_raw)
+                        gain = _parse_gain(gain_raw)
                         device_index = int(data.get("device", 0))
                         sdr_type_str = data.get("sdr_type", "rtlsdr")
                         fft_size = int(data.get("fft_size", 1024))
@@ -1243,7 +1251,7 @@ def init_waterfall_websocket(app: Flask):
                         continue
                     try:
                         gain_raw = data.get("gain")
-                        new_gain = None if gain_raw is None or str(gain_raw).lower() == "auto" else float(gain_raw)
+                        new_gain = _parse_gain(gain_raw)
                         gain_sdr_type = _resolve_sdr_type(str(iq_retune_key[0]))
                         gain_cmd = SDRFactory.get_builder(gain_sdr_type).build_iq_capture_command(
                             device=_build_dummy_device(int(iq_retune_key[1]), gain_sdr_type),
