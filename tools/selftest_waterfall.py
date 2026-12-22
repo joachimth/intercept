@@ -7,7 +7,10 @@ counted.  It prints a timeline of waterfall frames and audio bytes per second
 around each retune, so a stall shows up as a row of zeros.
 
     python3 tools/selftest_waterfall.py [--sdr-type sdrplay] [--device 0]
-        [--freq 100.0] [--retune 99.6] [--port 5050] [--force]
+        [--freq 100.0] [--retune 99.6] [--port 5050] [--force] [--no-modes]
+
+Afterwards it runs tools/selftest_modes.py: pager, sensors, aircraft and ships
+on the same receiver.  --busy only prints whether a receiver is in use.
 
 Exit code: 0 passed, 1 a stall was seen, 2 could not run, 3 skipped because
 the receiver is in use (override with --force).
@@ -287,8 +290,36 @@ def main() -> int:
     parser.add_argument("--watch", type=float, default=20.0, help="seconds to watch after the first retune")
     parser.add_argument("--hops", type=int, default=6, help="quick retunes at the end")
     parser.add_argument("--force", action="store_true", help="run even when a receiver is in use")
+    parser.add_argument("--busy", action="store_true", help="only print busy/free: is a receiver in use right now?")
+    parser.add_argument("--no-modes", action="store_true", help="skip the decoder modes (tools/selftest_modes.py)")
+    args = parser.parse_args()
+    if args.busy:
+        try:
+            print("busy" if any(d.get("in_use") for d in Bench(args).http("/devices/status") or []) else "free")
+        except Exception:
+            print("unknown")
+        return 0
     try:
-        return run(parser.parse_args())
+        rc = run(args)
+        if rc in (0, 1) and not args.no_modes:
+            # The waterfall is one user of the receiver; the decoder modes are the others.
+            import selftest_modes
+
+            print()
+            modes_rc = selftest_modes.run(
+                argparse.Namespace(
+                    sdr_type=args.sdr_type,
+                    device=args.device,
+                    gain=args.gain,
+                    port=args.port,
+                    force=args.force,
+                    listen=float(os.environ.get("SELFTEST_MODE_SECONDS", "20")),
+                    modes=os.environ.get("SELFTEST_MODES", "pager,sensor,adsb,ais"),
+                    pager_freq=os.environ.get("SELFTEST_PAGER_FREQ", "169.8"),
+                )
+            )
+            rc = rc or (1 if modes_rc else 0)
+        return rc
     except Exception as exc:  # the report must say why, not just end
         print(f"CANNOT RUN: {type(exc).__name__}: {exc}")
         return 2
