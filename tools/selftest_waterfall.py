@@ -305,6 +305,17 @@ def main() -> int:
             # The waterfall is one user of the receiver; the decoder modes are the others.
             import selftest_modes
 
+            # The server gives the receiver back a moment after the stop: the
+            # capture process is ended first.  Longer than 20 s is a fault.
+            bench, asked = Bench(args), time.time()
+            while time.time() - asked < 20 and any(d.get("in_use") for d in bench.http("/devices/status") or []):
+                time.sleep(0.5)
+            still = [d.get("used_by") for d in bench.http("/devices/status") or [] if d.get("in_use")]
+            if still:
+                print(f"\nFAULT: the receiver is still held by {still} 20 s after the waterfall was stopped")
+                rc = 1
+            else:
+                print(f"\nreceiver given back {time.time() - asked:.1f} s after the waterfall test")
             print()
             modes_rc = selftest_modes.run(
                 argparse.Namespace(
