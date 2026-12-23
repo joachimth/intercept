@@ -228,7 +228,8 @@ def start_sensor() -> Response:
                 for line in app_module.sensor_process.stderr:
                     err = line.decode("utf-8", errors="replace").strip()
                     if err and not any(noise in err for noise in _stderr_noise):
-                        logger.debug(f"[rtl_433] {err}")
+                        # At info: when rtl_433 gives up on the receiver, this is the only place it says why
+                        logger.info(f"[rtl_433] {err}")
                         app_module.sensor_queue.put({"type": "info", "text": f"[rtl_433] {err}"})
 
             stderr_thread = threading.Thread(target=monitor_stderr)

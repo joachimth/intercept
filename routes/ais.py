@@ -420,6 +420,10 @@ def start_ais():
                 "Check that hackrf_info lists the device, then try again.",
                 400,
             )
+    elif sdr_type == SDRType.SDRPLAY:
+        # Without a serial AIS-catcher opens the first device it finds; with the
+        # RSP as the only radio that is still the right one, so don't refuse.
+        sdr_serial = _detected_serial(sdr_type, int(device))
 
     # Kill any existing process
     if app_module.ais_process:
