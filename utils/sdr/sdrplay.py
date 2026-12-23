@@ -128,7 +128,9 @@ class SDRPlayCommandBuilder(CommandBuilder):
         """
         device_str = self._build_device_string(device)
 
-        cmd = ["rtl_433", "-d", device_str, "-f", f"{frequency_mhz}M", "-F", "json"]
+        # "-F log" as well: with only "-F json" rtl_433 keeps its warnings and
+        # errors to itself, and a start that fails on the receiver gives no reason.
+        cmd = ["rtl_433", "-d", device_str, "-f", f"{frequency_mhz}M", "-F", "json", "-F", "log"]
 
         if gain is not None and gain > 0:
             cmd.extend(["-g", str(int(gain))])
