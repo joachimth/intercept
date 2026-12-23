@@ -3655,7 +3655,7 @@ const Waterfall = (function () {
     }
 
     function _loadDevices() {
-        fetch('/devices')
+        return fetch('/devices')
             .then((r) => r.json())
             .then((devices) => {
                 _devices = Array.isArray(devices) ? devices : [];
@@ -3693,7 +3693,9 @@ const Waterfall = (function () {
         _setupFrequencyBarInteraction();
         _setupControlListeners();
 
-        _loadDevices();
+        // The first start waits for the list: before it the selector is empty
+        // and the start would ask for an RTL-SDR that may not be there.
+        const devicesReady = _loadDevices();
 
         const center = _currentCenter();
         const span = _currentSpan();
@@ -3738,7 +3740,7 @@ const Waterfall = (function () {
 
         setTimeout(_resizeCanvases, 60);
         _drawFreqAxis();
-        Promise.resolve(start()).catch((err) => {
+        devicesReady.then(() => (_active ? start() : null)).catch((err) => {
             _setStatus(`Waterfall start failed: ${err}`);
             _setVisualStatus('ERROR');
         });
