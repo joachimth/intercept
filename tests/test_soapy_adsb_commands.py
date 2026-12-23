@@ -53,3 +53,30 @@ def test_readsb_bias_tee_option(builder, sdr_type):
     cmd = builder().build_adsb_command(device, gain=30, bias_t=True)
     # readsb rejects --enable-bias-t; its option is --enable-biastee
     assert "--enable-bias-t" not in cmd
+
+
+def _rsp(serial="2401015D60"):
+    return SDRDevice(
+        sdr_type=SDRType.SDRPLAY,
+        index=0,
+        name="RSP1B",
+        serial=serial,
+        driver="sdrplay",
+        capabilities=SDRPlayCommandBuilder.CAPABILITIES,
+    )
+
+
+def test_sdrplay_ais_command_uses_the_native_backend():
+    """AIS-catcher reads ``-d`` as a serial; a SoapySDR string made it refuse to start."""
+    cmd = SDRPlayCommandBuilder().build_ais_command(_rsp(), gain=40, tcp_port=10110)
+    assert cmd[cmd.index("-d") + 1] == "2401015D60"
+    assert not any("soapysdr" in part or "driver=" in part for part in cmd)
+    assert cmd[cmd.index("-S") + 1 : cmd.index("-S") + 4] == ["10110", "JSON_FULL", "on"]
+    assert cmd[cmd.index("-gs") + 1 :][:2] == ["GRDB", "40"]
+    assert "-gr" not in cmd
+
+
+def test_sdrplay_ais_command_without_serial_or_gain():
+    cmd = SDRPlayCommandBuilder().build_ais_command(_rsp("N/A"), gain=None, udp_host="10.0.0.2", udp_port=10110)
+    assert "-d" not in cmd and "-gs" not in cmd
+    assert cmd[-3:] == ["-u", "10.0.0.2", "10110"]

@@ -151,26 +151,23 @@ class SDRPlayCommandBuilder(CommandBuilder):
         """
         Build AIS-catcher command for AIS vessel tracking with SDRPlay.
 
-        Uses AIS-catcher with SoapySDR support.
+        Uses AIS-catcher's native SDRplay backend (flag 's' in its device table).
+        AIS-catcher takes ``-d <serial>``; a SoapySDR device string is read as a
+        serial number that no device has, and AIS-catcher then refuses to start.
         """
-        device_str = self._build_device_string(device)
+        cmd = ["AIS-catcher"]
 
-        cmd = [
-            "AIS-catcher",
-            "-d",
-            f"soapysdr -d {device_str}",
-            "-S",
-            str(tcp_port),
-            "-o",
-            "5",
-            "-q",
-        ]
+        if device.serial and device.serial != "N/A":
+            cmd.extend(["-d", device.serial])
+
+        # TCP server with full JSON output, as the AIS route parses it
+        cmd.extend(["-S", str(tcp_port), "JSON_FULL", "on", "-q"])
 
         if gain is not None and gain > 0:
-            cmd.extend(["-gr", "tuner", str(int(gain))])
+            # SDRplay is set by gain reduction in dB (20-59), like IFGR elsewhere
+            cmd.extend(["-gs", "GRDB", str(max(20, min(59, int(gain))))])
 
-        if bias_t:
-            cmd.extend(["-gr", "biastee", "1"])
+        # AIS-catcher's SDRplay backend has no bias-tee setting.
 
         if udp_host and udp_port:
             cmd.extend(["-u", udp_host, str(udp_port)])
