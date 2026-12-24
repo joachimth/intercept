@@ -213,7 +213,21 @@ def start_sensor() -> Response:
         cmd.extend(["-C", units])
 
         try:
-            app_module.sensor_process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            # An SDRplay is handed over by its API service, which can still hold the
+            # receiver for a moment after the previous mode's decoder has exited;
+            # rtl_433 then fails to open it at once. Give it two more tries.
+            attempts = 3 if sdr_type == SDRType.SDRPLAY else 1
+            for attempt in range(1, attempts + 1):
+                app_module.sensor_process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if attempt == attempts:
+                    break
+                try:
+                    app_module.sensor_process.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    break
+                reason = app_module.sensor_process.stderr.read().decode("utf-8", errors="replace").strip()
+                logger.warning(f"rtl_433 gave up at once (try {attempt} of {attempts}): {reason[-200:]}")
+                time.sleep(2)
             register_process(app_module.sensor_process)
 
             # Start output thread
