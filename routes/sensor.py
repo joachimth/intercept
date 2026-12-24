@@ -55,6 +55,9 @@ def stream_sensor_output(process: subprocess.Popen[bytes]) -> None:
             try:
                 # rtl_433 outputs JSON objects, one per line
                 data = json.loads(line)
+                if not data.get("model"):
+                    # Not a sensor reading: rtl_433's own message, e.g. why it gave up on the SDR
+                    logger.info(f"[rtl_433] {line[:300]}")
                 data["type"] = "sensor"
                 app_module.sensor_queue.put(data)
 
@@ -89,6 +92,7 @@ def stream_sensor_output(process: subprocess.Popen[bytes]) -> None:
                         pass
             except json.JSONDecodeError:
                 # Not JSON, send as raw
+                logger.info(f"[rtl_433] {line[:300]}")
                 app_module.sensor_queue.put({"type": "raw", "text": line})
 
     except Exception as e:
