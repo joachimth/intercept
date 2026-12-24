@@ -34,9 +34,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from selftest_waterfall import ROOT, session_cookie  # noqa: E402
 
 PROTOCOLS = ["POCSAG512", "POCSAG1200", "POCSAG2400", "FLEX"]
-# Kept under logs/, which a deployment can mount as a volume: the log is then
+# Kept under instance/, which deployments keep in a volume: the log is then
 # the lasting record of what was received, across restarts and new images.
-LOG_FILE = "logs/pager_messages.log"
+LOG_FILE = "instance/pager_messages.log"
 OLD_LOG_FILE = "pager_messages.log"
 
 
