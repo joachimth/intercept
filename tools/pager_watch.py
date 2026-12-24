@@ -34,6 +34,10 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from selftest_waterfall import ROOT, session_cookie  # noqa: E402
 
 PROTOCOLS = ["POCSAG512", "POCSAG1200", "POCSAG2400", "FLEX"]
+# Kept under logs/, which a deployment can mount as a volume: the log is then
+# the lasting record of what was received, across restarts and new images.
+LOG_FILE = "logs/pager_messages.log"
+OLD_LOG_FILE = "pager_messages.log"
 
 
 def call(base: str, cookie: str, path: str, body: dict | None = None) -> tuple[int, dict]:
@@ -55,11 +59,20 @@ def call(base: str, cookie: str, path: str, body: dict | None = None) -> tuple[i
 
 
 def logged(path: pathlib.Path) -> list[str]:
-    """The logged messages, oldest first."""
+    """The logged pager messages, oldest first (other modes log to the same file)."""
     try:
-        return [line for line in path.read_text(errors="replace").splitlines() if " | " in line]
+        lines = path.read_text(errors="replace").splitlines()
     except OSError:
         return []
+    return [line for line in lines if line.split(" | ")[1:2] and line.split(" | ")[1].startswith(("POCSAG", "FLEX"))]
+
+
+def use_lasting_log(root: pathlib.Path) -> None:
+    """Make logs/ and carry over what was logged to the old place, once."""
+    new, old = root / LOG_FILE, root / OLD_LOG_FILE
+    new.parent.mkdir(exist_ok=True)
+    if not new.exists() and old.exists():
+        new.write_text(old.read_text(errors="replace"))
 
 
 def report(lines: list[str], state_path: pathlib.Path, show: bool = False) -> list[str]:
@@ -107,6 +120,9 @@ def main() -> int:
         print(f"state: the server answered {code} to /status")
         return 1
 
+    use_lasting_log(ROOT)
+    if status.get("log_file") != str((ROOT / LOG_FILE).resolve()):
+        call(base, cookie, "/logging", {"log_file": LOG_FILE})
     note = "decoder already running"
     if not status.get("running"):
         _, devices = call(base, cookie, "/devices/status")
@@ -130,7 +146,7 @@ def main() -> int:
         note += ", logging switched on"
 
     _, status = call(base, cookie, "/status")
-    lines = logged(ROOT / str(status.get("log_file") or "pager_messages.log"))
+    lines = logged(ROOT / LOG_FILE)
     print(f"state: {note}; {len(lines)} message(s) in the log")
     for line in report(lines, pathlib.Path(args.state), args.show_messages):
         print(line)

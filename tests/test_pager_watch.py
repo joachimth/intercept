@@ -39,3 +39,13 @@ def test_a_log_that_started_over_is_reported_from_zero(tmp_path):
     state = tmp_path / "state.json"
     pager_watch.report([FIRST] * 7, state)
     assert pager_watch.report([SECOND], state)[0].startswith("NEW: 1 new")
+
+
+def test_only_pager_lines_count_and_the_old_log_is_carried_over(tmp_path):
+    (tmp_path / "pager_messages.log").write_text(FIRST + "\n2026-12-24 10:01:00 | Acurite-Tower | {}\n")
+    pager_watch.use_lasting_log(tmp_path)
+    new = tmp_path / "logs" / "pager_messages.log"
+    assert pager_watch.logged(new) == [FIRST]
+    new.write_text(SECOND + "\n")
+    pager_watch.use_lasting_log(tmp_path)  # never overwrites the lasting log
+    assert pager_watch.logged(new) == [SECOND]
