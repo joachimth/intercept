@@ -12,7 +12,9 @@ Each run
     with message logging switched on;
   * counts the messages logged so far and prints one line starting with
     ``NEW:`` when there are more than at the last report. The line holds the
-    count and the time of the latest message, never the messages themselves.
+    count and the time of the latest message. The messages themselves are
+    printed too (one ``MSG:`` line each, newest 60 at most) only when asked
+    for with ``--show-messages``.
 
 Without news it prints a ``state:`` line only. Exit code 0 unless the server
 cannot be reached.
@@ -32,6 +34,10 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from selftest_waterfall import ROOT, session_cookie  # noqa: E402
 
 PROTOCOLS = ["POCSAG512", "POCSAG1200", "POCSAG2400", "FLEX"]
+# Kept under instance/, which deployments keep in a volume: the log is then
+# the lasting record of what was received, across restarts and new images.
+LOG_FILE = "instance/pager_messages.log"
+OLD_LOG_FILE = "pager_messages.log"
 
 
 def call(base: str, cookie: str, path: str, body: dict | None = None) -> tuple[int, dict]:
@@ -52,27 +58,47 @@ def call(base: str, cookie: str, path: str, body: dict | None = None) -> tuple[i
     return code, parsed if isinstance(parsed, dict) else {"data": parsed}
 
 
-def logged(path: pathlib.Path) -> tuple[int, str]:
-    """Number of logged messages and the timestamp of the latest one."""
+def logged(path: pathlib.Path) -> list[str]:
+    """The logged pager messages, oldest first (other modes log to the same file)."""
     try:
-        lines = [line for line in path.read_text(errors="replace").splitlines() if " | " in line]
+        lines = path.read_text(errors="replace").splitlines()
     except OSError:
-        return 0, ""
-    return len(lines), (lines[-1].split(" | ", 1)[0] if lines else "")
+        return []
+    return [line for line in lines if line.split(" | ")[1:2] and line.split(" | ")[1].startswith(("POCSAG", "FLEX"))]
 
 
-def report(count: int, latest: str, state_path: pathlib.Path) -> str | None:
-    """The NEW line when there are more messages than at the last report, else None."""
+def use_lasting_log(root: pathlib.Path) -> None:
+    """Make logs/ and carry over what was logged to the old place, once."""
+    new, old = root / LOG_FILE, root / OLD_LOG_FILE
+    new.parent.mkdir(exist_ok=True)
+    if not new.exists() and old.exists():
+        new.write_text(old.read_text(errors="replace"))
+
+
+def report(lines: list[str], state_path: pathlib.Path, show: bool = False) -> list[str]:
+    """The NEW line (and with show, the new messages) when there is news, else nothing.
+
+    What was reported with and without the messages is kept apart, so switching
+    --show-messages on sends the messages already counted once.
+    """
+    key = "shown" if show else "told"
     try:
-        told = int(json.loads(state_path.read_text()).get("told", 0))
+        state = json.loads(state_path.read_text())
+        told = int(state.get(key, 0))
     except (OSError, ValueError):
-        told = 0
+        state, told = {}, 0
+    count = len(lines)
     if count < told:  # the log started over (new container)
         told = 0
     if count == told:
-        return None
-    state_path.write_text(json.dumps({"told": count}))
-    return f"NEW: {count - told} new pager message(s), {count} in the log, latest at {latest}"
+        return []
+    state[key] = count
+    state_path.write_text(json.dumps(state))
+    latest = lines[-1].split(" | ", 1)[0]
+    out = [f"NEW: {count - told} new pager message(s), {count} in the log, latest at {latest}"]
+    if show:
+        out += [f"MSG: {line[:300]}" for line in lines[told:][-60:]]
+    return out
 
 
 def main() -> int:
@@ -81,6 +107,7 @@ def main() -> int:
     parser.add_argument("--gain", default="40")
     parser.add_argument("--port", type=int, default=int(os.environ.get("INTERCEPT_PORT", "5050")))
     parser.add_argument("--state", default=str(ROOT / "instance" / "pager_watch.json"))
+    parser.add_argument("--show-messages", action="store_true", help="print the new messages too")
     args = parser.parse_args()
     base, cookie = f"http://127.0.0.1:{args.port}", session_cookie()
 
@@ -93,6 +120,9 @@ def main() -> int:
         print(f"state: the server answered {code} to /status")
         return 1
 
+    use_lasting_log(ROOT)
+    if status.get("log_file") != str((ROOT / LOG_FILE).resolve()):
+        call(base, cookie, "/logging", {"log_file": LOG_FILE})
     note = "decoder already running"
     if not status.get("running"):
         _, devices = call(base, cookie, "/devices/status")
@@ -116,11 +146,10 @@ def main() -> int:
         note += ", logging switched on"
 
     _, status = call(base, cookie, "/status")
-    count, latest = logged(ROOT / str(status.get("log_file") or "pager_messages.log"))
-    print(f"state: {note}; {count} message(s) in the log")
-    news = report(count, latest, pathlib.Path(args.state))
-    if news:
-        print(news)
+    lines = logged(ROOT / LOG_FILE)
+    print(f"state: {note}; {len(lines)} message(s) in the log")
+    for line in report(lines, pathlib.Path(args.state), args.show_messages):
+        print(line)
     return 0
 
 
