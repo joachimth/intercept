@@ -1050,6 +1050,10 @@ DEFAULT_DEVICE = _get_env("DEFAULT_DEVICE", "0")
 
 # Pager defaults
 DEFAULT_PAGER_FREQ = _get_env("PAGER_FREQ", "929.6125M")
+# National letters in POCSAG text: pagers send 7-bit characters, and several
+# countries use the codes of [ \ ] { | } for their own letters. "dk" (also
+# "no"), "se" (also "fi") or "de"; empty leaves the text as received.
+PAGER_CHARSET = _get_env("PAGER_CHARSET", "").strip().lower()
 
 # Timeouts
 PROCESS_TIMEOUT = _get_env_int("PROCESS_TIMEOUT", 5)

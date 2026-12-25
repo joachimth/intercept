@@ -61,7 +61,7 @@ def call(base: str, cookie: str, path: str, body: dict | None = None) -> tuple[i
 def logged(path: pathlib.Path) -> list[str]:
     """The logged pager messages, oldest first (other modes log to the same file)."""
     try:
-        lines = path.read_text(errors="replace").splitlines()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
     return [line for line in lines if line.split(" | ")[1:2] and line.split(" | ")[1].startswith(("POCSAG", "FLEX"))]
