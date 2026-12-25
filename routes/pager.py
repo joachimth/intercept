@@ -20,6 +20,7 @@ from typing import Any
 from flask import Blueprint, Response, jsonify, request
 
 import app as app_module
+import config
 from utils.constants import PROCESS_START_WAIT
 from utils.dependencies import get_tool_path, install_hint
 from utils.logging import pager_logger as logger
@@ -43,6 +44,24 @@ pager_bp = Blueprint("pager", __name__)
 # Track which device is being used
 pager_active_device: int | None = None
 pager_active_sdr_type: str | None = None
+
+
+# 7-bit national variants (ISO 646): what the codes of [ \ ] { | } stand for.
+_NATIONAL_LETTERS = {
+    "dk": "ÆØÅæøå",
+    "no": "ÆØÅæøå",
+    "se": "ÄÖÅäöå",
+    "fi": "ÄÖÅäöå",
+    "de": "ÄÖÜäöü",
+}
+
+
+def national_letters(msg: dict[str, str], charset: str) -> dict[str, str]:
+    """Put a country's own letters into the text of a POCSAG alpha message."""
+    letters = _NATIONAL_LETTERS.get(charset)
+    if letters and msg.get("msg_type") == "Alpha" and msg.get("protocol", "").startswith("POCSAG"):
+        msg["message"] = msg["message"].translate(str.maketrans("[\\]{|}", letters))
+    return msg
 
 
 def parse_multimon_output(line: str) -> dict[str, str] | None:
@@ -115,7 +134,7 @@ def log_message(msg: dict[str, Any]) -> None:
     if not app_module.logging_enabled:
         return
     try:
-        with open(app_module.log_file_path, "a") as f:
+        with open(app_module.log_file_path, "a", encoding="utf-8") as f:
             timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             f.write(
                 f"{timestamp} | {msg.get('protocol', 'UNKNOWN')} | {msg.get('address', '')} | {msg.get('message', '')}\n"
@@ -222,6 +241,7 @@ def stream_decoder(master_fd: int, process: subprocess.Popen[bytes]) -> None:
 
                         parsed = parse_multimon_output(line)
                         if parsed:
+                            national_letters(parsed, config.PAGER_CHARSET)
                             parsed["timestamp"] = datetime.now().strftime("%H:%M:%S")
                             app_module.output_queue.put({"type": "message", **parsed})
                             log_message(parsed)
